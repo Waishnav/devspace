@@ -1,4 +1,4 @@
-import { isObjectValue, isFunctionValue, isJsonString, isJsonObject, optionalFields } from "./json-value.js";
+import { isObjectValue, isFunctionValue, isJsonString, isJsonNumber, isJsonObject, optionalFields } from "./json-value.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import assert from "node:assert/strict";
@@ -1166,6 +1166,67 @@ test("aborting one MCP request does not poison the next stateless request", asyn
   await waitForFile(join(root, "finished"));
 });
 
+test("an aborted HTTP write_stdin preserves its final output for reconnection", async (t) => {
+  const { root, localBaseUrl, accessToken } = await httpServerFixture(t, "devspace-aborted-poll-test-");
+
+  const opened = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "open_workspace", arguments: { path: root },
+  });
+
+  const workspaceId = (await opened.json()).result.structuredContent.workspace_id;
+
+  const started = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "exec_command",
+    arguments: {
+      workspace_id: workspaceId, yield_time_ms: 0,
+      cmd: "node -e \"const fs=require('node:fs');process.stdin.once('data',()=>{fs.writeFileSync('polled','');const t=setInterval(()=>{if(fs.existsSync('release')){clearInterval(t);console.log('retained-http-result');process.exit(0)}},20)})\"",
+    },
+  });
+
+  const sessionId = (await started.json()).result.structuredContent.session_id;
+  assert.equal(isJsonNumber(sessionId), true);
+
+  // Observe completion of the real manager call before reconnecting, including its error path.
+  const write = ProcessSessionManager.prototype.write;
+  let finishPoll: () => void = () => {};
+  let pollSettled = false;
+  const pollFinished = new Promise<void>((resolve) => { finishPoll = resolve; });
+  t.mock.method(ProcessSessionManager.prototype, "write", async function (
+    this: ProcessSessionManager, input: Parameters<typeof write>[0],
+  ) {
+    try {
+      return await write.call(this, input);
+    } finally {
+      pollSettled = true;
+      finishPoll();
+    }
+  });
+
+  const controller = new AbortController();
+
+  const poll = postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "write_stdin",
+    arguments: { workspace_id: workspaceId, session_id: sessionId, chars: "go\n", yield_time_ms: 10_000 },
+  }, { signal: controller.signal });
+
+  await waitForFile(join(root, "polled"), 5_000);
+  assert.equal(pollSettled, false, "the poll must still be pending when cancelled");
+  controller.abort();
+  await assert.rejects(poll, /abort/i);
+  await writeFile(join(root, "release"), "");
+  await pollFinished;
+
+  const reconnected = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+    name: "write_stdin",
+    arguments: { workspace_id: workspaceId, session_id: sessionId, yield_time_ms: 2_000 },
+  });
+
+  const body = await reconnected.json();
+  assert.notEqual(body.result?.isError, true, JSON.stringify(body));
+  assert.equal(body.result.structuredContent.exit_code, 0);
+  assert.match(body.result.structuredContent.result, /retained-http-result/);
+});
+
 test("experimental Code Mode executes over stateless HTTP MCP requests", async (t) => {
   const { root, localBaseUrl, accessToken } = await httpServerFixture(
     t,
@@ -1511,18 +1572,23 @@ async function git(cwd: string, args: string[]): Promise<void> {
   await execFileAsync("git", args, { cwd });
 }
 
-async function waitForFile(path: string): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+/** Keeps legacy retry tolerance; explicit deadlines use elapsed time and include a final check. */
+async function waitForFile(path: string, timeoutMs?: number): Promise<void> {
+  const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+
+  for (let attempt = 0; ; attempt += 1) {
     try {
       await access(path);
 
       return;
     } catch {
+      const expired = deadline === undefined ? attempt >= 100 : performance.now() >= deadline;
+
+      if (expired) assert.fail(`Timed out waiting for ${path}`);
+
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
-
-  assert.fail(`Timed out waiting for ${path}`);
 }
 
 async function issueTestAccessToken(
