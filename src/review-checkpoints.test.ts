@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -18,6 +18,93 @@ test("a clean workspace reports no changes from the last-shown checkpoint", asyn
 
   assert.equal(clean.summary.files, 0);
   assert.equal(clean.patch, "");
+});
+
+test("review trees match a fresh index even when a linked worktree has staged changes", async (t) => {
+  const root = await committedRepository(t);
+  await writeFile(join(root, ".gitignore"), "*.ignored\n");
+  await writeFile(join(root, "tracked.ignored"), "tracked despite the ignore rule\n");
+  await writeFile(join(root, "deleted.txt"), "tracked file to delete\n");
+  await git(root, ["add", ".gitignore", "deleted.txt"]);
+  await git(root, ["add", "-f", "tracked.ignored"]);
+  await git(root, ["commit", "-m", "Add snapshot fixtures"]);
+
+  const worktreeDir = await mkdtemp(join(tmpdir(), "devspace-review-linked-test-"));
+  t.after(() => rm(worktreeDir, { recursive: true, force: true }));
+  const worktree = join(worktreeDir, "checkout");
+  await git(root, ["worktree", "add", "--detach", worktree]);
+  await git(worktree, ["rm", "--cached", "tracked.ignored"]);
+  await writeFile(join(worktree, "tracked.ignored"), "still present on disk\n");
+  await writeFile(join(worktree, "staged.ignored"), "an ignored file staged by the user\n");
+  await git(worktree, ["add", "-f", "staged.ignored"]);
+  await writeFile(join(worktree, "README.md"), "staged content\n");
+  await git(worktree, ["add", "README.md"]);
+  await writeFile(join(worktree, "README.md"), "working tree content\n");
+  await rm(join(worktree, "deleted.txt"));
+  await writeFile(join(worktree, "untracked.txt"), "untracked content\n");
+  const indexPath = await gitOutput(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+  const indexBefore = await readFile(indexPath);
+  const workspaceId = "ws_linked";
+  const manager = createReviewCheckpointManager();
+
+  assert.deepEqual(await manager.initializeWorkspace({ workspaceId, root: worktree }), { available: true });
+  const baseline = `refs/devspace/review/${workspaceId}/open`;
+  assert.equal(await gitOutput(worktree, ["rev-parse", `${baseline}^{tree}`]), await freshSnapshotTree(t, worktree, "HEAD"));
+  assert.equal(await gitOutput(worktree, ["show", `${baseline}:README.md`]), "working tree content");
+  assert.equal(await gitOutput(worktree, ["show", `${baseline}:tracked.ignored`]), "still present on disk");
+  await assert.rejects(() => git(worktree, ["cat-file", "-e", `${baseline}:staged.ignored`]));
+
+  await writeFile(join(worktree, ".gitignore"), "*.ignored\nuntracked.txt\n");
+  await writeFile(join(worktree, "untracked.txt"), "changed after workspace open\n");
+  const review = await manager.reviewChanges({ workspaceId, root: worktree, markReviewed: false });
+  assert.equal(
+    await gitOutput(worktree, ["rev-parse", `${review.reviewRef}^{tree}`]),
+    await freshSnapshotTree(t, worktree, baseline),
+  );
+  assert.deepEqual(await readFile(indexPath), indexBefore);
+});
+
+test("review snapshots capture files hidden from Git status by index flags", async (t) => {
+  const root = await committedRepository(t);
+  await git(root, ["update-index", "--assume-unchanged", "README.md"]);
+  await writeFile(join(root, "README.md"), "changed despite assume-unchanged\n");
+  const workspaceId = "ws_assumed";
+  const manager = createReviewCheckpointManager();
+
+  assert.deepEqual(await manager.initializeWorkspace({ workspaceId, root }), { available: true });
+  const baseline = `refs/devspace/review/${workspaceId}/open`;
+  assert.equal(await gitOutput(root, ["show", `${baseline}:README.md`]), "changed despite assume-unchanged");
+  assert.match(await gitOutput(root, ["ls-files", "-v", "README.md"]), /^h /);
+});
+
+test("review snapshots apply changed clean filters to files with cached stat data", async (t) => {
+  const root = await committedRepository(t);
+  const dataPath = join(root, "data.txt");
+  await writeFile(dataPath, "one\r\ntwo\r\n");
+  await utimes(dataPath, 1, 1);
+  await git(root, ["-c", "core.autocrlf=false", "add", "data.txt"]);
+  await git(root, ["commit", "-m", "Track CRLF data"]);
+  await git(root, ["config", "core.autocrlf", "false"]);
+  await writeFile(join(root, ".gitattributes"), "data.txt text\n");
+  const workspaceId = "ws_normalized";
+  const manager = createReviewCheckpointManager();
+
+  assert.deepEqual(await manager.initializeWorkspace({ workspaceId, root }), { available: true });
+  const baseline = `refs/devspace/review/${workspaceId}/open`;
+  assert.equal(await gitOutput(root, ["rev-parse", `${baseline}^{tree}`]), await freshSnapshotTree(t, root, "HEAD"));
+  assert.equal(await gitOutput(root, ["show", `${baseline}:data.txt`]), "one\ntwo");
+
+  await git(root, ["add", ".gitattributes"]);
+  await git(root, ["add", "--renormalize", "data.txt"]);
+  await git(root, ["commit", "-m", "Normalize CRLF data"]);
+  await writeFile(join(root, ".gitattributes"), "# No conversion\n");
+
+  const review = await manager.reviewChanges({ workspaceId, root, markReviewed: false });
+  assert.equal(
+    await gitOutput(root, ["rev-parse", `${review.reviewRef}^{tree}`]),
+    await freshSnapshotTree(t, root, baseline),
+  );
+  assert.equal(await gitOutput(root, ["show", `${review.reviewRef}:data.txt`]), "one\r\ntwo");
 });
 
 test("initialization reports whether aggregate review is available", async (t) => {
@@ -395,6 +482,16 @@ async function unbornRepository(t: TestContext): Promise<string> {
   await git(root, ["config", "user.name", "DevSpace Test"]);
 
   return root;
+}
+
+async function freshSnapshotTree(t: TestContext, cwd: string, parent: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "devspace-review-reference-index-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_INDEX_FILE: join(dir, "index") };
+  await execFileAsync("git", ["read-tree", parent], { cwd, env });
+  await execFileAsync("git", ["add", "-A", "--", "."], { cwd, env });
+
+  return (await execFileAsync("git", ["write-tree"], { cwd, env })).stdout.trim();
 }
 
 async function deleteReviewRef(

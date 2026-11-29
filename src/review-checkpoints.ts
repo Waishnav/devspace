@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, open, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { git, getGitEligibility, safeWorkspaceRefSegment } from "./git.js";
@@ -323,9 +323,13 @@ async function createWorkingTreeSnapshot(gitRoot: string, parent?: string): Prom
   const env = checkpointEnv(indexPath);
 
   try {
-    await git(gitRoot, parent ? ["read-tree", parent] : ["read-tree", "--empty"], { env });
-    await git(gitRoot, ["add", "-A", "--", "."], { env });
-    const tree = (await git(gitRoot, ["write-tree"], { env })).stdout.trim();
+    if (!parent || !await seedSnapshotIndex(gitRoot, parent, indexPath, env)) {
+      await rm(indexPath, { force: true });
+      await git(gitRoot, [...SNAPSHOT_INDEX_OPTIONS, "read-tree", parent ?? "--empty"], { env });
+    }
+
+    await git(gitRoot, [...SNAPSHOT_INDEX_OPTIONS, "add", "-A", "--", "."], { env });
+    const tree = (await git(gitRoot, [...SNAPSHOT_INDEX_OPTIONS, "write-tree"], { env })).stdout.trim();
     const commitArgs = ["commit-tree", tree];
 
     if (parent) commitArgs.push("-p", parent);
@@ -334,6 +338,70 @@ async function createWorkingTreeSnapshot(gitRoot: string, parent?: string): Prom
     return (await git(gitRoot, commitArgs, { env })).stdout.trim();
   } finally {
     await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+const SNAPSHOT_INDEX_OPTIONS = [
+  "-c", "core.splitIndex=false",
+  "-c", "core.fsmonitor=false",
+  "-c", "core.untrackedCache=false",
+  "-c", "core.trustCtime=true",
+  "-c", "core.checkStat=default",
+];
+
+const PATHS_WITH_CONVERSION_ATTRIBUTES = ":(exclude,attr:!filter !text !crlf !eol !ident !working-tree-encoding)";
+
+async function seedSnapshotIndex(
+  gitRoot: string,
+  parent: string,
+  indexPath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  try {
+    const realIndex = (await git(gitRoot, ["rev-parse", "--path-format=absolute", "--git-path", "index"]))
+      .stdout.replace(/\r?\n$/, "");
+
+    const source = await open(realIndex, "r");
+
+    try {
+      const { atime, mtimeMs } = await source.stat();
+      await writeFile(indexPath, await source.readFile());
+      // Keep Git's racy-index checks conservative when it reads the copy.
+      await utimes(indexPath, atime, Math.floor(mtimeMs / 1000));
+    } finally {
+      await source.close();
+    }
+
+    // Match the fresh-index baseline, retaining stat data only for identical entries.
+    // In particular, staged additions must not pull ignored files into the snapshot.
+    await git(gitRoot, [...SNAPSHOT_INDEX_OPTIONS, "read-tree", "--reset", "-i", parent], { env });
+
+    const [entries, autocrlf, attributes] = await Promise.all([
+      git(gitRoot, [...SNAPSHOT_INDEX_OPTIONS, "ls-files", "-v", "-z"], { env }),
+      git(gitRoot, ["config", "--type=bool", "--default=false", "core.autocrlf"], { env }),
+      git(gitRoot, [...SNAPSHOT_INDEX_OPTIONS, "ls-files", "-z", "--", PATHS_WITH_CONVERSION_ATTRIBUTES], { env }),
+    ]);
+
+    // A fresh index hashes files with current conversion rules and has no local index flags.
+    const indexEntries = entries.stdout.split("\0");
+
+    if (autocrlf.stdout.trim() !== "false" || attributes.stdout || indexEntries.some((entry) => /^[Sa-z] /.test(entry))) {
+      return false;
+    }
+
+    // Attributes in the parent may have normalized content before the rules were removed.
+    if (indexEntries.some((entry) => /(?:^|\/)\.gitattributes$/.test(entry.slice(2)))) {
+      const parentAttributes = await git(gitRoot, [
+        `--attr-source=${parent}`, ...SNAPSHOT_INDEX_OPTIONS, "ls-files", "-z", "--", PATHS_WITH_CONVERSION_ATTRIBUTES,
+      ], { env });
+
+      return !parentAttributes.stdout;
+    }
+
+    return true;
+  } catch {
+    // An absent or unusable index is only an optimization miss.
+    return false;
   }
 }
 

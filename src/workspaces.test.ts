@@ -49,6 +49,64 @@ test("a checkout exposes initial and nested instruction context", async (t) => {
 
 });
 
+test("Git instruction discovery respects ignores, skipped directories, and workspace scope", async (t) => {
+  const context = await fixture(t);
+  const gitRoot = await createGitProject(context.root);
+  const workspaceRoot = join(gitRoot, "project");
+  await writeFile(join(gitRoot, ".gitignore"), "ignored/\n/node_modules/\n");
+
+  for (const folder of ["nested", "nested/ignored", "nested/node_modules", "gone", "ignored"]) {
+    await mkdir(join(workspaceRoot, folder), { recursive: true });
+  }
+
+  const tracked = join(workspaceRoot, "ignored", "AGENTS.md");
+  const untracked = join(workspaceRoot, "nested", "CLAUDE.MD");
+
+  for (const path of [
+    tracked,
+    untracked,
+    join(workspaceRoot, "nested", "ignored", "CLAUDE.md"),
+    join(workspaceRoot, "nested", "node_modules", "AGENTS.md"),
+    join(workspaceRoot, "nested", "node_modules", "CLAUDE.md"),
+    join(workspaceRoot, "gone", "AGENTS.md"),
+  ]) {
+    await writeFile(path, "instructions\n");
+  }
+
+  await git(gitRoot, [
+    "add", "-f", "--", "project/ignored/AGENTS.md", "project/nested/node_modules/AGENTS.md", "project/gone/AGENTS.md",
+  ]);
+  await rm(join(workspaceRoot, "gone", "AGENTS.md"));
+
+  const opened = await context.registry.openWorkspace(workspaceRoot);
+  assert.deepEqual(opened.availableAgentsFiles.map((file) => file.path), [tracked, untracked]);
+
+  const added = join(workspaceRoot, "gone", "CLAUDE.md");
+  await writeFile(added, "new instructions\n");
+  await writeFile(join(workspaceRoot, ".gitignore"), "nested/CLAUDE.MD\n");
+  const reopened = await context.registry.openWorkspace(workspaceRoot);
+  assert.deepEqual(reopened.availableAgentsFiles.map((file) => file.path), [added, tracked]);
+});
+
+test("Git instruction discovery skips symlinked files and directories", {
+  skip: platform() === "win32",
+}, async (t) => {
+  const context = await fixture(t);
+  const root = await createGitProject(context.root);
+  const nested = join(root, "nested");
+  const outside = join(context.outsideRoot, "AGENTS.md");
+  await mkdir(nested);
+  await writeFile(outside, "outside instructions\n");
+  await writeFile(join(nested, "AGENTS.md"), "original instructions\n");
+  await symlink(outside, join(root, "CLAUDE.md"));
+  await git(root, ["add", "nested/AGENTS.md", "CLAUDE.md"]);
+  await rm(nested, { recursive: true });
+  await symlink(context.outsideRoot, nested);
+
+  const opened = await context.registry.openWorkspace(root);
+  assert.deepEqual(opened.availableAgentsFiles, []);
+});
+
 test("global instruction symlinks may target user-managed files outside agentDir", {
   skip: platform() === "win32",
 }, async (t) => {

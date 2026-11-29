@@ -9,10 +9,11 @@ import type {
   WorkspaceSession,
   WorkspaceStore,
 } from "./workspace-store.js";
-import { mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import type { ServerConfig } from "./config.js";
+import { git } from "./git.js";
 import {
   createManagedWorktree,
   discardRestoredManagedWorktree,
@@ -114,6 +115,7 @@ const MAX_CACHED_WORKSPACES = 32;
 export class WorkspaceRegistry {
   private readonly workspaces = new Map<string, Workspace>();
   private readonly pendingCheckoutOpens = new Map<string, Promise<WorkspaceContext>>();
+  private readonly pendingInstructionScans = new Map<string, Promise<string[]>>();
   private readonly pendingRestores = new Map<
     string,
     Promise<BetterResult<void, ManagedWorktreeFeatureError>>
@@ -719,20 +721,32 @@ export class WorkspaceRegistry {
 
     const discovered: AvailableAgentsFile[] = [];
 
-    await walkWorkspace(root, async (path, entry) => {
-      if (!entry.isFile()) return;
-
-      if (!CONTEXT_FILE_NAMES.has(entry.name)) return;
-
-      if (loadedPaths.has(path)) return;
+    for (const path of await this.instructionCandidates(root)) {
+      if (loadedPaths.has(path)) continue;
       const realPath = await tryRealpath(path);
 
-      if (realPath && loadedRealPaths.has(realPath)) return;
+      if (realPath && loadedRealPaths.has(realPath)) continue;
 
       discovered.push({ path });
-    });
+    }
 
     return discovered.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  private async instructionCandidates(root: string): Promise<string[]> {
+    const pending = this.pendingInstructionScans.get(root);
+
+    if (pending) return pending;
+
+    // Share concurrent scans without hiding changes to untracked files or ignore rules.
+    const scan = discoverInstructionFiles(root);
+    this.pendingInstructionScans.set(root, scan);
+
+    try {
+      return await scan;
+    } finally {
+      this.pendingInstructionScans.delete(root);
+    }
   }
 }
 
@@ -773,6 +787,50 @@ const SKIPPED_CONTEXT_DIRS = new Set([
   ".turbo",
   ".cache",
 ]);
+
+async function discoverInstructionFiles(root: string): Promise<string[]> {
+  let output: string;
+
+  try {
+    ({ stdout: output } = await git(root, [
+      "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z",
+      ...Array.from(SKIPPED_CONTEXT_DIRS, (name) => `--exclude=${name}/`),
+      "--",
+      ...Array.from(CONTEXT_FILE_NAMES, (name) => `:(glob)**/${name}`),
+    ]));
+  } catch {
+    const files: string[] = [];
+    await walkWorkspace(root, (path, entry) => {
+      if (entry.isFile() && CONTEXT_FILE_NAMES.has(entry.name)) files.push(path);
+    });
+
+    return files;
+  }
+
+  const canonicalRoot = await tryRealpath(root);
+
+  if (!canonicalRoot) return [];
+
+  const files: string[] = [];
+
+  for (const entry of new Set(output.split("\0"))) {
+    if (!entry) continue;
+
+    const segments = entry.split("/");
+
+    if (segments.slice(0, -1).some((segment) => SKIPPED_CONTEXT_DIRS.has(segment))) continue;
+
+    const path = join(root, ...segments);
+    // The index can still list deleted files or paths replaced by symlinks.
+    const stats = await lstat(path).catch(() => undefined);
+
+    if (stats?.isFile() && await tryRealpath(path) === join(canonicalRoot, ...segments)) {
+      files.push(path);
+    }
+  }
+
+  return files;
+}
 
 export function formatAgentsPath(path: string, workspaceRoot: string | undefined): string {
   if (!workspaceRoot) return path.split(sep).join("/");
