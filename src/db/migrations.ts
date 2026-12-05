@@ -114,6 +114,10 @@ const migrations: Migration[] = [
   },
 ];
 
+export function listMigrationManifest(): ReadonlyArray<{ version: number; name: string }> {
+  return migrations.map(({ version, name }) => ({ version, name }));
+}
+
 export function migrateDatabase(sqlite: SqliteDatabase): void {
   transaction(sqlite, () => {
     sqlite.exec(`

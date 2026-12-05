@@ -120,9 +120,7 @@ page errors, so install that command for browser QA. No seeded state or real
 host is needed. Read the generated report and inspect screenshots before
 claiming that the UI works; use a real host for host-specific behavior.
 
-See [.agents/skills/replay-qa/SKILL.md](.agents/skills/replay-qa/SKILL.md) for
-scenarios, interactive `--serve` mode, and attaching PR evidence. Stop the serve
-process when finished.
+Run `pnpm qa --help` for options (`--serve`, `--theme`, `--checkout`, `--no-build`) and `scripts/qa/publish-evidence.sh` for attaching PR evidence. Stop the serve process when finished.
 
 ## Build the website
 
