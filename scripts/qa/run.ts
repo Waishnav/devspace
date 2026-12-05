@@ -42,12 +42,33 @@ const { values: options, positionals } = parseArgs({
     theme: { type: "string", default: "light" },
     "bare-host": { type: "boolean", default: false },
     list: { type: "boolean", default: false },
+    help: { type: "boolean", short: "h", default: false },
   },
 });
+
+const USAGE = `Usage: pnpm qa [options] [scenario...]
+
+Replay scripted MCP tool calls against an isolated DevSpace server and render cards in a local MCP Apps host.
+
+Options:
+  --list               List available scenarios and exit
+  --theme <light|dark> Host theme (default: light)
+  --bare-host          Send theme without host CSS style variables
+  --checkout <path>    QA another DevSpace checkout or worktree
+  --no-build           Skip \`pnpm build:app\` in the target checkout
+  --no-browser         Skip agent-browser rendering and screenshots
+  --serve              Keep one scenario's server and host running for interactive inspection
+  -h, --help           Show this help message`;
 
 const cleanups: Array<() => Promise<void>> = [];
 
 async function main(): Promise<void> {
+  if (options.help) {
+    console.log(USAGE);
+
+    return;
+  }
+
   if (options.list) {
     for (const name of await listScenarioNames()) {
       const scenario = await loadScenario(name);
