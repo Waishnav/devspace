@@ -25,7 +25,7 @@ changes, including allowed roots. Changes on disk do not hot-reload.
   "server": {
     "host": "127.0.0.1",
     "port": 7676,
-    // Public origin only; do not append /mcp.
+    // Public base URL; an optional path prefix is supported. Do not append /mcp.
     "publicBaseUrl": "https://devspace.example.com",
     "allowedHosts": [],
     "trustProxy": false,
@@ -65,9 +65,59 @@ Omitted keys use the defaults shown.
 
 ## Server
 
-`publicBaseUrl` is the tunnel origin MCP clients use for OAuth discovery.
-Allowed Host headers derive from it, so requests through any other hostname
-get `403 Invalid Host`; `["*"]` in `allowedHosts` is for local debugging only.
+`publicBaseUrl` is the complete public base URL MCP clients use for OAuth discovery.
+Its optional pathname is the instance context path, so `https://devspace.example.com/ma`
+produces the public MCP URL `https://devspace.example.com/ma/mcp` and Workspace pages
+under `/ma/web`. Do not include `/mcp` itself. This lets multiple DevSpace instances
+share one hostname behind a reverse proxy. The proxy should route the matching
+`/ma/` traffic to this instance and strip `/ma` before forwarding ordinary requests;
+OAuth Well-Known requests must be routed to the same instance while retaining their
+full `/.well-known/.../ma...` request path.
+
+Allowed Host headers derive from the URL hostname, so requests through any other
+hostname get `403 Invalid Host`; `["*"]` in `allowedHosts` is for local debugging only.
+
+For multiple instances behind Nginx, give each instance a distinct prefix in
+`publicBaseUrl` (for example `/ma` and `/mb`). Route each instance’s
+`/.well-known/oauth-authorization-server/<prefix>` and
+`/.well-known/oauth-protected-resource/<prefix>/mcp` requests to that instance
+without rewriting the URI. Route its ordinary `/<prefix>/` traffic to the same
+instance with the prefix stripped (`proxy_pass http://upstream/;`). This also
+routes prefixed OAuth endpoints such as `/ma/authorize` to the backend’s
+`/authorize` handler. For example, the Nginx locations for two instances can be:
+
+```nginx
+location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/ma(.*)$ {
+    proxy_pass http://devspace_ma;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+location ^~ /ma/ {
+    proxy_pass http://devspace_ma/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+}
+
+location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/mb(.*)$ {
+    proxy_pass http://devspace_mb;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+location ^~ /mb/ {
+    proxy_pass http://devspace_mb/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+}
+```
+
+The Well-Known rules preserve the full URI; the ordinary prefix rules strip
+`/ma` or `/mb` before forwarding.
 
 `trustProxy` controls which client IP DevSpace logs and rate-limits OAuth by.
 `false` ignores forwarding headers. `"loopback"` trusts `X-Forwarded-For` only
@@ -91,8 +141,8 @@ metadata but keeps `show_changes`.
 
 DevSpace records each workspace tool call, with its arguments and result, in
 the local state database, grouped into turns that close at each
-`show_changes`. Browse them at `/web` on your public origin after signing in
-with the Owner password. Strings are truncated and common secret patterns are
+`show_changes`. Browse them at `/web` (or `<context-path>/web` when `publicBaseUrl`
+contains a path prefix) after signing in with the Owner password. Strings are truncated and common secret patterns are
 redacted, but file contents and command output are kept as the tools returned
 them.
 
@@ -127,8 +177,8 @@ Neither mode tells the model to prefer subagents for routine work.
 ### Resource aliases
 
 `allowedResourceUrls` accepts exact alternate MCP resource URLs for clients
-connecting through an alias. The normal `server.publicBaseUrl` `/mcp` resource
-is always allowed automatically. Supply a complete resource URL, such as
+connecting through an alias. The normal `server.publicBaseUrl` plus `/mcp`
+resource (including any configured context path) is always allowed automatically. Supply a complete resource URL, such as
 `https://alias.example.com/mcp`, rather than a hostname or origin. Aliases do
 not change discovery URLs or proxy routing.
 

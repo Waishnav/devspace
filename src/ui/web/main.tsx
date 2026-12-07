@@ -10,7 +10,11 @@ import { buildDiffTree, type DiffTreeNode } from "./diff-tree.js";
 import "../review-diff.css";
 import "./web.css";
 
-const BASE = "/web";
+const BASE = (() => {
+  const match = window.location.pathname.match(/^(.*)\/web(?:\/|$)/);
+
+  return match ? `${match[1]}/web` : "/web";
+})();
 
 type Route =
   | { page: "workspaces" }
@@ -29,7 +33,9 @@ interface TurnResponse {
 }
 
 function parseRoute(pathname: string): Route {
-  const match = pathname.match(/^\/web\/w\/([^/]+)(?:\/turns\/(\d+))?\/?$/);
+  const match = pathname.startsWith(`${BASE}/`)
+    ? pathname.slice(BASE.length).match(/^\/w\/([^/]+)(?:\/turns\/(\d+))?\/?$/)
+    : null;
 
   if (!match) return { page: "workspaces" };
 

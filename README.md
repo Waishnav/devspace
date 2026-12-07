@@ -149,6 +149,86 @@ workspace and:
 - show a change-review card at the end of a turn
 - delegate to your coding agents through the same `devspace agents` CLI
 
+### Run Multiple DevSpace Instances Behind One Domain (`/ma` and `/mb`)
+
+You can expose multiple DevSpace processes on one hostname by assigning each
+instance its own URL path prefix. Set the first instance's `publicBaseUrl` to
+`https://devspace.example.com/ma` and the second to
+`https://devspace.example.com/mb`. Do not append `/mcp`: DevSpace adds that
+endpoint suffix itself and serves the Workspace UI under the same prefix
+(`/ma/web` or `/mb/web`).
+
+Each process needs a distinct local port and its own config/state directory.
+For example, the relevant settings are:
+
+```jsonc
+// Instance A
+{
+  "server": { "host": "127.0.0.1", "port": 7676, "publicBaseUrl": "https://devspace.example.com/ma" },
+  "workspaces": { "allowedRoots": ["~/project-a"] },
+  "storage": { "stateDir": "~/.local/share/devspace-ma" }
+}
+```
+
+```jsonc
+// Instance B
+{
+  "server": { "host": "127.0.0.1", "port": 7677, "publicBaseUrl": "https://devspace.example.com/mb" },
+  "workspaces": { "allowedRoots": ["~/project-b"] },
+  "storage": { "stateDir": "~/.local/share/devspace-mb" }
+}
+```
+
+Keep each instance's `allowedRoots` narrow; it controls which local folders
+that instance can open. Save the two configurations in separate directories
+and start each process with its matching `DEVSPACE_CONFIG_DIR` (for example,
+`DEVSPACE_CONFIG_DIR=~/.devspace-ma devspace serve` and
+`DEVSPACE_CONFIG_DIR=~/.devspace-mb devspace serve`). The separate `storage.stateDir`
+values keep their databases and other persisted state isolated as well.
+
+The Nginx proxy must preserve the full URI for OAuth Well-Known discovery, but
+strip the `/ma` or `/mb` prefix from ordinary requests before forwarding:
+
+```nginx
+location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/ma(.*)$ {
+    proxy_pass http://127.0.0.1:7676;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+location ^~ /ma/ {
+    proxy_pass http://127.0.0.1:7676/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+}
+
+location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/mb(.*)$ {
+    proxy_pass http://127.0.0.1:7677;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+location ^~ /mb/ {
+    proxy_pass http://127.0.0.1:7677/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+}
+```
+
+Connect each host to its instance's MCP endpoint:
+
+```text
+https://devspace.example.com/ma/mcp
+https://devspace.example.com/mb/mcp
+```
+
+See the [configuration reference](https://devspace.run/docs/reference/configuration)
+for more on path prefixes and OAuth proxy routing.
+
 > [!NOTE]
 > Using DevSpace as an MCP connector isn't against OpenAI's Usage Policies — it's
 > a standard custom App/connector setup, and writing or running code isn't a

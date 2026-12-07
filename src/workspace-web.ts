@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import type { NextFunction, Request, Response, Router } from "express";
-import type { ServerConfig } from "./config.js";
+import { publicContextPath, publicUrl, type ServerConfig } from "./config.js";
 import {
   getActivityWorkspace,
   listActivityWorkspaces,
@@ -34,7 +34,7 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_LOGINS = 10;
 
 export function workspaceWebUrl(config: Pick<ServerConfig, "publicBaseUrl">): string {
-  return `${config.publicBaseUrl.replace(/\/+$/, "")}${WORKSPACE_WEB_PATH}/`;
+  return `${publicUrl(config.publicBaseUrl, WORKSPACE_WEB_PATH)}/`;
 }
 
 export interface WorkspaceWebOptions {
@@ -48,6 +48,8 @@ export interface WorkspaceWebOptions {
 export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
   const { config, activity, workspaces } = options;
   const buildDirectory = options.buildDirectory ?? fileURLToPath(new URL("../dist/web", import.meta.url));
+  const contextPath = publicContextPath(config.publicBaseUrl);
+  const publicWebPath = `${contextPath}${WORKSPACE_WEB_PATH}`;
   const sessions = new WebSessions();
   const failedLogins = new FailedLoginWindow();
   const router = express.Router();
@@ -66,16 +68,16 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
 
   router.get("/login", (req, res) => {
     if (sessions.isValid(sessionCookie(req))) {
-      res.redirect(303, safeNextPath(req.query.next));
+      res.redirect(303, safeNextPath(req.query.next, publicWebPath));
 
       return;
     }
 
-    sendLoginPage(res, 200, safeNextPath(req.query.next));
+    sendLoginPage(res, 200, safeNextPath(req.query.next, publicWebPath), publicWebPath);
   });
 
   router.post("/login", express.urlencoded({ extended: false, limit: "8kb" }), (req, res) => {
-    const next = safeNextPath(req.body?.next);
+    const next = safeNextPath(req.body?.next, publicWebPath);
 
     if (!isSameOriginRequest(req, config)) {
       res.status(403).type("text/plain").send("Cross-origin login is not allowed.");
@@ -84,14 +86,14 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
     }
 
     if (failedLogins.isLocked()) {
-      sendLoginPage(res, 429, next, "Too many failed attempts. Try again in a few minutes.");
+      sendLoginPage(res, 429, next, publicWebPath, "Too many failed attempts. Try again in a few minutes.");
 
       return;
     }
 
     if (!tokenMatches(String(req.body?.owner_token ?? ""), config.oauth.ownerToken)) {
       failedLogins.record();
-      sendLoginPage(res, 401, next, "The owner password was not accepted.");
+      sendLoginPage(res, 401, next, publicWebPath, "The owner password was not accepted.");
 
       return;
     }
@@ -100,7 +102,7 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
       httpOnly: true,
       sameSite: "strict",
       secure: isHttpsRequest(req),
-      path: WORKSPACE_WEB_PATH,
+      path: publicWebPath,
       maxAge: SESSION_TTL_MS,
     });
     res.redirect(303, next);
@@ -114,8 +116,8 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
     }
 
     sessions.revoke(sessionCookie(req));
-    res.clearCookie(SESSION_COOKIE, { path: WORKSPACE_WEB_PATH });
-    res.redirect(303, `${WORKSPACE_WEB_PATH}/login`);
+    res.clearCookie(SESSION_COOKIE, { path: publicWebPath });
+    res.redirect(303, `${publicWebPath}/login`);
   });
 
   router.use((req, res, next) => {
@@ -131,7 +133,10 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
       return;
     }
 
-    res.redirect(303, `${WORKSPACE_WEB_PATH}/login?next=${encodeURIComponent(req.originalUrl)}`);
+    const requestedPath = !contextPath || req.originalUrl.startsWith(`${contextPath}/`)
+      ? req.originalUrl
+      : `${contextPath}${req.originalUrl}`;
+    res.redirect(303, `${publicWebPath}/login?next=${encodeURIComponent(requestedPath)}`);
   });
 
   router.get("/api/workspaces", asyncRoute(async (_req, res) => {
@@ -177,7 +182,8 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
 
   // Every other path is a client-side page.
   router.get("/{*page}", asyncRoute(async (_req, res) => {
-    res.type("html").send(await readFile(`${buildDirectory}/index.html`, "utf8"));
+    const html = await readFile(`${buildDirectory}/index.html`, "utf8");
+    res.type("html").send(html.replace("<head>", `<head>\n    <base href="${publicWebPath}/" />`));
   }));
 
   return router;
@@ -280,16 +286,16 @@ function isHttpsRequest(req: Request): boolean {
   return req.secure || req.get("x-forwarded-proto")?.split(",")[0]?.trim() === "https";
 }
 
-function safeNextPath(value: WireInput): string {
-  const fallback = `${WORKSPACE_WEB_PATH}/`;
+function safeNextPath(value: WireInput, publicWebPath: string): string {
+  const fallback = `${publicWebPath}/`;
 
   if (!isJsonString(value)) return fallback;
 
-  if (!value.startsWith(`${WORKSPACE_WEB_PATH}/`) || value.startsWith("//") || value.includes("\\")) {
+  if (!value.startsWith(`${publicWebPath}/`) || value.startsWith("//") || value.includes("\\")) {
     return fallback;
   }
 
-  return value.startsWith(`${WORKSPACE_WEB_PATH}/login`) ? fallback : value;
+  return value.startsWith(`${publicWebPath}/login`) ? fallback : value;
 }
 
 function setSecurityHeaders(res: Response): void {
@@ -324,7 +330,7 @@ function asyncRoute(
   };
 }
 
-function sendLoginPage(res: Response, status: number, next: string, error?: string): void {
+function sendLoginPage(res: Response, status: number, next: string, publicWebPath: string, error?: string): void {
   res.status(status).type("html").send(`<!doctype html>
 <html lang="en">
   <head>
@@ -351,7 +357,7 @@ function sendLoginPage(res: Response, status: number, next: string, error?: stri
       <h1>DevSpace workspaces</h1>
       <p>Enter the owner password to view workspace activity on this machine.</p>
       ${error ? `<p class="error" role="alert">${htmlEscape(error)}</p>` : ""}
-      <form method="post" action="${WORKSPACE_WEB_PATH}/login">
+      <form method="post" action="${publicWebPath}/login">
         <input type="hidden" name="next" value="${htmlEscape(next)}" />
         <label for="owner_token">Owner password</label>
         <input id="owner_token" name="owner_token" type="password" autocomplete="current-password" autofocus required />

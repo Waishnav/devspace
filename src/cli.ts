@@ -13,7 +13,7 @@ import {
   installAgentsSkill,
   renderAgentsSkill,
 } from "./agents-skill.js";
-import { loadAgentConfig, loadConfig } from "./config.js";
+import { loadAgentConfig, loadConfig, publicUrl } from "./config.js";
 import type { AgentConfig, ServerConfig } from "./config.js";
 import { resolveCliWorkspaceContext } from "./cli-workspace.js";
 import {
@@ -430,7 +430,7 @@ function printInitResult(result: InitResult, authPath: string, unavailable: stri
 
     if (chatGpt) {
       report.allowed_roots = result.allowedRoots;
-      report.mcp_url = `${result.publicBaseUrl}/mcp`;
+      report.mcp_url = publicUrl(result.publicBaseUrl!, "mcp");
       report.owner_password_file = authPath;
     }
 
@@ -445,7 +445,7 @@ function printInitResult(result: InitResult, authPath: string, unavailable: stri
     ...unavailable.map((provider) => `Warning: ${provider} is not available yet.`),
     ...(chatGpt ? [
       `Project folders: ${result.allowedRoots!.join(", ")}`,
-      `ChatGPT connection URL: ${result.publicBaseUrl}/mcp`,
+      `ChatGPT connection URL: ${publicUrl(result.publicBaseUrl!, "mcp")}`,
       `Owner password: stored in ${authPath}. You enter it when ChatGPT asks to approve DevSpace access.`,
     ] : []),
     ...initNextSteps(result),
@@ -456,7 +456,7 @@ function printInteractiveInitResult(result: InitResult): void {
   const lines = [
     ...(result.allowedRoots ? [`Project folders: ${result.allowedRoots.join(", ")}`] : []),
     `Subagents: ${result.providers.join(", ")}`,
-    ...(result.publicBaseUrl ? [`ChatGPT connection URL: ${result.publicBaseUrl}/mcp`] : []),
+    ...(result.publicBaseUrl ? [`ChatGPT connection URL: ${publicUrl(result.publicBaseUrl, "mcp")}`] : []),
   ];
 
   prompts.note(lines.join("\n"), "DevSpace is ready");
@@ -588,7 +588,7 @@ async function runDoctor(): Promise<void> {
   try {
     const config = loadConfig();
     console.log(`Local MCP URL: http://${config.host}:${config.port}/mcp`);
-    console.log(`Public MCP URL: ${new URL("/mcp", config.publicBaseUrl).toString()}`);
+    console.log(`Public MCP URL: ${publicUrl(config.publicBaseUrl, "mcp")}`);
     console.log(`Allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log(`Allowed hosts: ${config.allowedHosts.join(", ")}`);
 

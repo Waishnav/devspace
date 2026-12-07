@@ -31,6 +31,7 @@
         },
         "publicBaseUrl": {
           "default": null,
+          "description": "Public base URL for this instance. Its pathname is the reverse-proxy context path; omit the MCP /mcp suffix.",
           "anyOf": [
             {
               "type": "string",

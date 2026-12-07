@@ -9,7 +9,9 @@ export const DEVSPACE_CONFIG_SCHEMA_URL =
 const serverConfigSchema = z.object({
   host: z.string().trim().min(1).default("127.0.0.1"),
   port: z.number().int().min(1).max(65_535).default(7676),
-  publicBaseUrl: z.string().url().nullable().default(null),
+  publicBaseUrl: z.string().url().nullable().default(null).describe(
+    "Public base URL for this instance. Its pathname is the reverse-proxy context path; omit the MCP /mcp suffix.",
+  ),
   allowedHosts: z.array(z.string().trim().min(1)).default([]),
   trustProxy: z.union([z.boolean(), z.literal("loopback")]).default(false),
 }).strict().prefault({});

@@ -30,9 +30,10 @@ consumer Muse currently documents connectors through APIs and CLIs.
     ```
 
   </Step>
-  <Step title="Save the public origin">
-    Use the origin **without** `/mcp`. Setup asks for it; you can change it
-    later:
+  <Step title="Save the public base URL">
+    Use the public base URL **without** `/mcp`. Include a path prefix such as
+    `/ma` when Nginx routes this instance under a subpath. Setup asks for it; you
+    can change it later:
 
     ```bash
     npx @waishnav/devspace config set publicBaseUrl https://your-tunnel.example.com

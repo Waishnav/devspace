@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { loadConfig } from "./config.js";
+import { workspaceWebUrl } from "./workspace-web.js";
 import { createServer } from "./server.js";
 import { writeTestDevspaceConfig } from "./test-support/config.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
@@ -67,6 +68,31 @@ test("workspace pages require an owner session", async (t) => {
   assert.equal(afterLogout.status, 401);
 });
 
+test("workspace pages preserve the public context path behind a prefix-stripping proxy", async (t) => {
+  const { baseUrl } = await startServer(t, "https://public.example.com/ma");
+  const loginPage = await fetch(`${baseUrl}/web/login`);
+  const loginHtml = await loginPage.text();
+  assert.match(loginHtml, /action="\/ma\/web\/login"/);
+
+  const page = await fetch(`${baseUrl}/web/w/ws_web`, { redirect: "manual" });
+  assert.equal(page.headers.get("location"), "/ma/web/login?next=%2Fma%2Fweb%2Fw%2Fws_web");
+
+  const sameOrigin = { Origin: baseUrl, "Sec-Fetch-Site": "same-origin" };
+  const accepted = await login(baseUrl, OWNER_TOKEN, sameOrigin, "/ma/web/w/ws_web");
+  assert.equal(accepted.status, 303);
+  assert.equal(accepted.headers.get("location"), "/ma/web/w/ws_web");
+  const cookie = accepted.headers.get("set-cookie") ?? "";
+  assert.match(cookie, /Path=\/ma\/web/);
+  const logout = await fetch(`${baseUrl}/web/logout`, {
+    method: "POST",
+    headers: { ...sameOrigin, Cookie: cookie.split(";")[0]! },
+    redirect: "manual",
+  });
+  assert.equal(logout.headers.get("location"), "/ma/web/login");
+  assert.match(logout.headers.get("set-cookie") ?? "", /Path=\/ma\/web/);
+  assert.equal(workspaceWebUrl({ publicBaseUrl: "https://public.example.com/ma" }), "https://public.example.com/ma/web/");
+});
+
 test("workspace pages reject hosts outside the allowed hosts", async (t) => {
   const { baseUrl } = await startServer(t);
 
@@ -79,11 +105,12 @@ test("workspace pages reject hosts outside the allowed hosts", async (t) => {
   assert.equal(response.statusCode, 403);
 });
 
-async function startServer(t: TestContext): Promise<{ baseUrl: string; root: string }> {
+async function startServer(t: TestContext, publicBaseUrl?: string): Promise<{ baseUrl: string; root: string }> {
   const root = await mkdtemp(join(tmpdir(), "devspace-web-test-"));
   const stateDir = join(root, "state");
 
   const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
+    server: publicBaseUrl ? { publicBaseUrl } : undefined,
     storage: { stateDir },
     workspaces: { allowedRoots: [root] },
     logging: { level: "silent" },

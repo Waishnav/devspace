@@ -19,7 +19,9 @@ export type ReviewFileMetadata = NonNullable<ToolResultCard["files"]>;
 export function parseReviewFiles(patch: string | undefined): FileDiffMetadata[] {
   if (!patch) return [];
 
-  return parsePatchFiles(patch, "review", true).flatMap((parsedPatch) => parsedPatch.files);
+  return parsePatchFiles(patch, {
+    disableLineMatching: true,
+  }).flatMap((parsedPatch) => parsedPatch.files);
 }
 
 export function reviewFileKey(fileDiff: FileDiffMetadata, index: number): string {
@@ -134,7 +136,7 @@ function diffStats(fileDiff: FileDiffMetadata): { additions: number; removals: n
   );
 }
 
-function diffOptions(themeType: ReviewThemeType): FileDiffOptions<undefined> {
+function diffOptions(themeType: ReviewThemeType): FileDiffOptions<undefined, undefined> {
   return {
     theme: {
       light: "pierre-light",

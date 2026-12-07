@@ -11,6 +11,58 @@ import { SqliteOAuthStore } from "./oauth-store.js";
 import { createServer } from "./server.js";
 import { writeTestDevspaceConfig } from "./test-support/config.js";
 
+test("OAuth discovery preserves a reverse-proxy context path", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-http-oauth-prefix-"));
+  const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
+    server: { publicBaseUrl: "https://agent.example.com/ma" },
+    storage: { stateDir: join(root, "state") },
+    workspaces: { allowedRoots: [root] },
+    logging: { level: "silent" },
+  }));
+  const running = createServer(config);
+  const listener = running.app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await running.close();
+    listener.closeAllConnections();
+    await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(listener, "listening");
+  const address = listener.address();
+  assert.ok(address && !isJsonString(address));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  const authorizationResponse = await fetch(`${baseUrl}/.well-known/oauth-authorization-server/ma`);
+  assert.equal(authorizationResponse.status, 200);
+  const authorizationMetadata = await authorizationResponse.json() as {
+    issuer: string;
+    authorization_endpoint: string;
+    token_endpoint: string;
+    registration_endpoint?: string;
+    revocation_endpoint?: string;
+  };
+  assert.equal(authorizationMetadata.issuer, "https://agent.example.com/ma");
+  assert.equal(new URL(authorizationMetadata.authorization_endpoint).pathname, "/ma/authorize");
+  assert.equal(new URL(authorizationMetadata.token_endpoint).pathname, "/ma/token");
+  assert.equal(new URL(authorizationMetadata.registration_endpoint!).pathname, "/ma/register");
+  assert.equal(new URL(authorizationMetadata.revocation_endpoint!).pathname, "/ma/revoke");
+
+  const resourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/ma/mcp`);
+  assert.equal(resourceResponse.status, 200);
+  const resourceMetadata = await resourceResponse.json() as {
+    resource: string;
+    authorization_servers: string[];
+  };
+  assert.equal(resourceMetadata.resource, "https://agent.example.com/ma/mcp");
+  assert.deepEqual(resourceMetadata.authorization_servers, ["https://agent.example.com/ma"]);
+
+  const challenge = await fetch(`${baseUrl}/mcp`);
+  assert.equal(challenge.status, 401);
+  assert.ok(challenge.headers.get("www-authenticate")?.includes(
+    "https://agent.example.com/.well-known/oauth-protected-resource/ma/mcp",
+  ));
+});
+
 test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "devspace-http-oauth-"));
   const canonical = "https://agent.example.com/mcp";
