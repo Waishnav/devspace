@@ -579,7 +579,7 @@ class CodexAppServerRpc {
     if (!turn) return;
     const params = asRecord(event.params);
 
-    if (params?.item !== undefined) {
+    if (params?.item !== undefined && turnMatchesEvent(turn, event)) {
       turn.items.push(params.item);
 
       if (turn.items.length > MAX_TURN_ITEMS) turn.items.shift();
