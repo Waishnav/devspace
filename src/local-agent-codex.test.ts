@@ -259,3 +259,88 @@ test("a driver without a resolvable command is unavailable", async () => {
     assert.equal(unavailable.error.retryable, false);
   }
 });
+
+
+const staleCodexScript = `#!/usr/bin/env node
+import readline from "node:readline";
+let turn = 0;
+const output = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    output({ id: message.id, result: { userAgent: "fake" } });
+    return;
+  }
+  if (message.method === "thread/start" || message.method === "thread/resume") {
+    output({ id: message.id, result: { thread: { id: "thread" } } });
+    return;
+  }
+  if (message.method === "thread/unsubscribe") {
+    output({ id: message.id, result: {} });
+    return;
+  }
+  if (message.method === "turn/start") {
+    turn += 1;
+    const turnId = "turn_" + turn;
+    output({ id: message.id, result: { turn: { id: turnId } } });
+    setTimeout(() => {
+      if (turn === 1) {
+        const item = { type: "agentMessage", text: "first answer" };
+        output({ method: "item/completed", params: { threadId: "thread", turnId, item } });
+        output({ method: "turn/completed", params: { threadId: "thread", turn: { id: turnId, status: "completed", items: [item] } } });
+        return;
+      }
+      output({ method: "item/completed", params: { threadId: "thread", turnId: "turn_1", item: { type: "agentMessage", text: "stale old answer" } } });
+      output({ method: "turn/completed", params: { threadId: "thread", turn: { id: turnId, status: "completed", items: [] } } });
+    }, 50);
+  }
+});
+`;
+
+async function staleCodexFixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "devspace-codex-stale-turn-test-"));
+  const script = join(root, "fake-codex.mjs");
+  await writeFile(script, staleCodexScript, { mode: 0o700 });
+  await chmod(script, 0o700);
+  let command = script;
+  if (process.platform === "win32") {
+    command = join(root, "fake-codex.cmd");
+    await writeFile(command, `@echo off\r\nnode "%~dp0fake-codex.mjs" %*\r\n`, { encoding: "utf8" });
+  }
+  const runtime = new CodexAppServerRuntime({ command, env: process.env });
+  t.after(async () => {
+    await runtime.close();
+    await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await runtime.initialize();
+  return runtime;
+}
+
+test("a delayed item from a previous turn is not reported as this turn's answer", async (t) => {
+  const runtime = await staleCodexFixture(t);
+
+  const first = await runtime.run({
+    prompt: "first",
+    workspaceRoot: "/tmp/project",
+    writeMode: "read_only",
+  });
+
+  assert.equal(first.isOk() && first.value.finalResponse, "first answer");
+
+  const resumed = await runtime.run({
+    prompt: "resume",
+    workspaceRoot: "/tmp/project",
+    providerSessionId: "thread",
+  });
+
+  assert.equal(
+    resumed.isErr(),
+    true,
+    "an empty completion must not fall back to a previous turn's item",
+  );
+
+  if (resumed.isErr()) {
+    assert.equal(resumed.error.code, "PROVIDER_PROTOCOL_ERROR");
+  }
+});
