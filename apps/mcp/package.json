@@ -1,0 +1,32 @@
+{
+  "name": "@devspace/mcp",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@cloudflare/computer": "catalog:",
+    "@devspace/auth": "workspace:*",
+    "@devspace/core": "workspace:*",
+    "@devspace/db": "workspace:*",
+    "@devspace/github": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "drizzle-orm": "catalog:",
+    "effect": "catalog:",
+    "hono": "catalog:",
+    "just-bash": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "wrangler": "catalog:"
+  }
+}

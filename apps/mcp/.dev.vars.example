@@ -1,0 +1,15 @@
+# Copy to apps/mcp/.dev.vars for local testing with `pnpm dev:mcp`
+BETTER_AUTH_SECRET="devspace-local-secret-change-in-prod-32chars"
+GITHUB_CLIENT_ID="your-github-oauth-or-app-client-id"
+GITHUB_CLIENT_SECRET="your-github-oauth-or-app-client-secret"
+
+# Optional: GitHub App settings for org-level installations & webhooks
+GITHUB_APP_ID=""
+GITHUB_APP_SLUG=""
+GITHUB_APP_PRIVATE_KEY=""
+GITHUB_WEBHOOK_SECRET=""
+
+# Optional: quick local bearer token so you can test /mcp immediately without OAuth setup
+DEVSPACE_DEV_TOKEN="devspace_local_test_token"
+# Optional: GitHub Personal Access Token (ghp_/github_pat_) used with DEVSPACE_DEV_TOKEN locally
+GITHUB_TOKEN=""
