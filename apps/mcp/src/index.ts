@@ -328,9 +328,20 @@ app.get("/api/workspaces", async (c) => {
 });
 
 app.get("/api/workspaces/:id/diff", async (c) => {
+  const principal = await resolvePrincipal(c.req.raw, c.env);
+
+  if (!principal) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
   const workspaceId = c.req.param("id");
   const stub = c.env.WORKSPACE_DO.get(c.env.WORKSPACE_DO.idFromName(workspaceId));
-  const response = await stub.fetch("https://workspace.internal/diff", { method: "GET" });
+
+  const response = await stub.fetch("https://workspace.internal/diff", {
+    method: "GET",
+    headers: { "X-DevSpace-Org-Id": principal.organizationId },
+  });
+
   const text = await response.text();
 
   return new Response(text, {
@@ -340,9 +351,20 @@ app.get("/api/workspaces/:id/diff", async (c) => {
 });
 
 app.get("/api/workspaces/:id/status", async (c) => {
+  const principal = await resolvePrincipal(c.req.raw, c.env);
+
+  if (!principal) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
   const workspaceId = c.req.param("id");
   const stub = c.env.WORKSPACE_DO.get(c.env.WORKSPACE_DO.idFromName(workspaceId));
-  const response = await stub.fetch("https://workspace.internal/status", { method: "GET" });
+
+  const response = await stub.fetch("https://workspace.internal/status", {
+    method: "GET",
+    headers: { "X-DevSpace-Org-Id": principal.organizationId },
+  });
+
   const text = await response.text();
 
   return new Response(text, {

@@ -76,7 +76,7 @@ function getGhHelpText(): string {
     "  gh pr list | view [num] | create --title ... --body ... | checks [num] | comment <num> --body ... | diff [num] | edit <num> | merge <num>",
     "  gh run list [--limit N] | view <id> [--log-failed]",
     "  gh workflow run <workflow> [--ref <branch>]",
-    "  gh issue list | view <num>",
+    "  gh issue list | view <num> | create --title ... --body ... | comment <num> --body ...",
     "  gh repo view",
     "  gh search code <query>",
     "  gh api <endpoint> (read-only GET)",
@@ -540,6 +540,47 @@ async function handleIssueCommands(
     ];
 
     return { stdout: `${lines.join("\n")}\n`, stderr: "", exitCode: 0 };
+  }
+
+  if (subcommand === "create") {
+    const title = getFlag(parsed, "--title", "-t");
+
+    if (!title) {
+      return { stdout: "", stderr: "Usage: gh issue create --title <title> [--body <text>]\n", exitCode: 1 };
+    }
+
+    const body = getFlag(parsed, "--body", "-b") ?? "";
+
+    const response = await octokit.rest.issues.create({
+      owner,
+      repo,
+      title,
+      body,
+    });
+
+    return {
+      stdout: `Created issue #${response.data.number}: ${response.data.html_url}\n`,
+      stderr: "",
+      exitCode: 0,
+    };
+  }
+
+  if (subcommand === "comment") {
+    const issueNumber = Number(rest[0]);
+    const body = getFlag(parsed, "--body", "-b") ?? "";
+
+    if (!Number.isInteger(issueNumber) || issueNumber <= 0 || body.length === 0) {
+      return { stdout: "", stderr: "Usage: gh issue comment <number> --body <text>\n", exitCode: 1 };
+    }
+
+    const response = await octokit.rest.issues.createComment({
+      owner,
+      repo,
+      issue_number: issueNumber,
+      body,
+    });
+
+    return { stdout: `Comment posted: ${response.data.html_url}\n`, stderr: "", exitCode: 0 };
   }
 
   return { stdout: "", stderr: `Unsupported gh issue subcommand: ${subcommand ?? "(none)"}\n`, exitCode: 1 };

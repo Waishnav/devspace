@@ -116,11 +116,12 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       inputSchema: {
         repo: z.string().min(1).describe("GitHub repository in 'owner/repo' format."),
         ref: z.string().optional().describe("Branch, tag, or commit SHA to hydrate (defaults to repo default branch)."),
+        branch: z.string().optional().describe("Optional new working branch name to create from ref (defaults to devspace/<workspace_id>)."),
         workspace_id: z.string().optional().describe("Existing workspace_id to resume."),
         task: z.string().optional().describe("Short description of the task you are working on."),
       },
     },
-    async ({ repo, ref, workspace_id, task }) => {
+    async ({ repo, ref, branch, workspace_id, task }) => {
       if (!principal.githubToken) {
         return {
           isError: true,
@@ -142,15 +143,20 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
 
       const response = await stub.fetch("https://workspace.internal/open", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-DevSpace-Org-Id": principal.organizationId,
+        },
         body: JSON.stringify({
           workspaceId,
           organizationId: principal.organizationId,
           userId: principal.userId,
           repo: parsedRepo.fullName,
           ref,
+          branch,
           task,
           githubToken: principal.githubToken,
+          githubLogin: principal.githubLogin,
         }),
       });
 
@@ -237,7 +243,10 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
 
       const response = await stub.fetch("https://workspace.internal/read", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-DevSpace-Org-Id": principal.organizationId,
+        },
         body: JSON.stringify({ path, offset, limit }),
       });
 
@@ -271,7 +280,10 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
 
       const response = await stub.fetch("https://workspace.internal/write", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-DevSpace-Org-Id": principal.organizationId,
+        },
         body: JSON.stringify({ path, content }),
       });
 
@@ -319,7 +331,10 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
 
       const response = await stub.fetch("https://workspace.internal/edit", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-DevSpace-Org-Id": principal.organizationId,
+        },
         body: JSON.stringify({ path, edits: normalizedEdits }),
       });
 
@@ -355,7 +370,10 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
 
       const response = await stub.fetch("https://workspace.internal/bash", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-DevSpace-Org-Id": principal.organizationId,
+        },
         body: JSON.stringify({
           command,
           githubToken: principal.githubToken,
@@ -404,7 +422,11 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
     },
     async ({ workspace_id }) => {
       const stub = getWorkspaceStub(env, workspace_id);
-      const response = await stub.fetch("https://workspace.internal/diff", { method: "GET" });
+
+      const response = await stub.fetch("https://workspace.internal/diff", {
+        method: "GET",
+        headers: { "X-DevSpace-Org-Id": principal.organizationId },
+      });
 
       // SAFETY: WorkspaceDO /diff returns DiffDoResponse JSON.
       const diff = (await response.json()) as DiffDoResponse;

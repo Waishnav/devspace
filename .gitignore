@@ -4,3 +4,7 @@ releases/
 .devspace-dev/
 .env
 *.log
+
+.turbo/
+.wrangler/
+.tanstack/

@@ -16,20 +16,25 @@ catalog:
   just-bash: 3.6.0
   "@cloudflare/computer": 0.11.5
   "@cloudflare/workers-types": ^4.20251213.0
-  "@cloudflare/vite-plugin": ^1.21.0
+  "@cloudflare/vite-plugin": 1.22.0
   "@modelcontextprotocol/sdk": ^1.29.0
   "@modelcontextprotocol/server": ^2.0.0
   "@modelcontextprotocol/ext-apps": ^1.7.2
   "@pierre/diffs": ^1.3.6
-  "@tanstack/react-router": ^1.120.0
+  "@tanstack/react-router": 1.170.23
+  "@tanstack/react-start": 1.168.40
   "@tanstack/react-query": ^5.76.0
+  class-variance-authority: ^0.7.1
+  clsx: ^2.1.1
+  tailwind-merge: ^3.3.1
+  vite-tsconfig-paths: ^5.1.4
   react: ^19.2.6
   react-dom: ^19.2.6
   "@types/react": ^19.2.15
   "@types/react-dom": ^19.2.3
   "@types/node": ^22.15.0
-  vite: ^6.3.5
-  "@vitejs/plugin-react": ^4.5.0
+  vite: ^7.3.1
+  "@vitejs/plugin-react": ^5.1.2
   wrangler: ^4.50.0
   lucide-react: ^0.561.0
   tailwindcss: ^4.1.0
@@ -43,4 +48,5 @@ allowBuilds:
   msgpackr-extract: false
   node-liblzma: false
   protobufjs: false
+  sharp: false
   workerd: true
