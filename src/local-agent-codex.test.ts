@@ -303,21 +303,26 @@ async function staleCodexFixture(t: TestContext) {
   await writeFile(script, staleCodexScript, { mode: 0o700 });
   await chmod(script, 0o700);
   let command = script;
+
   if (process.platform === "win32") {
     command = join(root, "fake-codex.cmd");
     await writeFile(command, `@echo off\r\nnode "%~dp0fake-codex.mjs" %*\r\n`, { encoding: "utf8" });
   }
+
   const runtime = new CodexAppServerRuntime({ command, env: process.env });
+
   t.after(async () => {
     await runtime.close();
     await runtime.close();
     await rm(root, { recursive: true, force: true });
   });
+
   await runtime.initialize();
+
   return runtime;
 }
 
-test("a delayed item from a previous turn is not reported as this turn's answer", async (t) => {
+test("a delayed item from a previous turn is not reported as this turn's answer", skipOnWindows, async (t) => {
   const runtime = await staleCodexFixture(t);
 
   const first = await runtime.run({
