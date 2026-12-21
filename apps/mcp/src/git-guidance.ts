@@ -15,6 +15,15 @@ export interface GitGuidanceContext {
   readonly isPath: (arg: string) => Promise<boolean>;
 }
 
+/**
+ * A refused form: `form` is a short, argument-free label for telemetry (never the
+ * command line), `message` is the line the model reads.
+ */
+export interface GitRefusal {
+  readonly form: string;
+  readonly message: string;
+}
+
 /** Global options that may precede the subcommand: `git -C dir log`, `git --no-pager diff`. */
 function stripGlobalOptions(args: ReadonlyArray<string>): ReadonlyArray<string> {
   let index = 0;
@@ -34,6 +43,11 @@ function stripGlobalOptions(args: ReadonlyArray<string>): ReadonlyArray<string> 
   return args.slice(index);
 }
 
+/** A flag without any glued value: `--grep=x` -> `--grep`, `-Sfoo` -> `-S`. */
+function flagName(arg: string): string {
+  return arg.startsWith("--") ? (arg.split("=")[0] ?? arg) : arg.slice(0, 2);
+}
+
 /** `git log` flags the workspace git implements; anything else is refused with guidance. */
 function isSupportedLogFlag(arg: string): boolean {
   return (
@@ -47,7 +61,7 @@ function isSupportedLogFlag(arg: string): boolean {
   );
 }
 
-async function logGuidance(rest: ReadonlyArray<string>, ctx: GitGuidanceContext): Promise<string | undefined> {
+async function logGuidance(rest: ReadonlyArray<string>, ctx: GitGuidanceContext): Promise<GitRefusal | undefined> {
   const history = `gh api 'repos/${ctx.repo}/commits?path=<path>'`;
   const unsupported = `git log here supports only [-n <count>] [--oneline] [--format=<spec>] [<ref>]`;
 
@@ -55,12 +69,16 @@ async function logGuidance(rest: ReadonlyArray<string>, ctx: GitGuidanceContext)
     const arg = rest[index] ?? "";
 
     if (arg === "--") {
-      return `${unsupported}, not paths. For a file's history use ${history}.`;
+      return { form: "git log -- <path>", message: `${unsupported}, not paths. For a file's history use ${history}.` };
     }
 
     if (arg.startsWith("-")) {
       if (!isSupportedLogFlag(arg)) {
-        return `${unsupported}; ${arg} is not available. Use git diff for your changes, or ${history} for a file's history.`;
+        return {
+          // The flag name only, never its value.
+          form: `git log ${flagName(arg)}`,
+          message: `${unsupported}; ${arg} is not available. Use git diff for your changes, or ${history} for a file's history.`,
+        };
       }
 
       if (arg === "-n" || arg === "--format" || arg === "--pretty") {
@@ -71,7 +89,10 @@ async function logGuidance(rest: ReadonlyArray<string>, ctx: GitGuidanceContext)
     }
 
     if (await ctx.isPath(arg)) {
-      return `${unsupported}, not paths. For the history of ${arg} use gh api 'repos/${ctx.repo}/commits?path=${arg}'.`;
+      return {
+        form: "git log <path>",
+        message: `${unsupported}, not paths. For the history of ${arg} use gh api 'repos/${ctx.repo}/commits?path=${arg}'.`,
+      };
     }
   }
 
@@ -81,7 +102,7 @@ async function logGuidance(rest: ReadonlyArray<string>, ctx: GitGuidanceContext)
 export async function unsupportedGitForm(
   args: ReadonlyArray<string>,
   ctx: GitGuidanceContext,
-): Promise<string | undefined> {
+): Promise<GitRefusal | undefined> {
   const [subcommand, ...rest] = stripGlobalOptions(args);
   const depth = `the workspace is a depth-1 clone of ${ctx.baseRef}`;
 
@@ -94,7 +115,10 @@ export async function unsupportedGitForm(
         const ref = spec.slice(0, colon) || "HEAD";
         const path = spec.slice(colon + 1);
 
-        return `git show <ref>:<path> is not supported. Use the read tool for the working copy, or for another ref: gh api 'repos/${ctx.repo}/contents/${path}?ref=${ref}' | jq -r .content | base64 -d`;
+        return {
+          form: "git show <ref>:<path>",
+          message: `git show <ref>:<path> is not supported. Use the read tool for the working copy, or for another ref: gh api 'repos/${ctx.repo}/contents/${path}?ref=${ref}' | jq -r .content | base64 -d`,
+        };
       }
 
       return undefined;
@@ -106,7 +130,10 @@ export async function unsupportedGitForm(
       if (range) {
         const [from, to] = range.split(/\.{2,3}/);
 
-        return `git diff <a>..<b> is not supported: ${depth}. Use git diff [--stat] for your changes, or gh api repos/${ctx.repo}/compare/${from || ctx.baseRef}...${to || "HEAD"} for two pushed refs.`;
+        return {
+          form: "git diff <a>..<b>",
+          message: `git diff <a>..<b> is not supported: ${depth}. Use git diff [--stat] for your changes, or gh api repos/${ctx.repo}/compare/${from || ctx.baseRef}...${to || "HEAD"} for two pushed refs.`,
+        };
       }
 
       return undefined;
@@ -115,17 +142,17 @@ export async function unsupportedGitForm(
     case "log":
       return logGuidance(rest, ctx);
     case "grep":
-      return "git grep is not available; use rg <pattern> [path] (same working tree).";
+      return { form: "git grep", message: "git grep is not available; use rg <pattern> [path] (same working tree)." };
     case "blame":
-      return `git blame is not available: ${depth}, so it has no history. For who changed a file use gh api 'repos/${ctx.repo}/commits?path=<path>'.`;
+      return { form: "git blame", message: `git blame is not available: ${depth}, so it has no history. For who changed a file use gh api 'repos/${ctx.repo}/commits?path=<path>'.` };
     case "rebase":
-      return `git rebase is not available: ${depth}, single-branch. Keep committing on the current branch; its PR targets ${ctx.baseRef}.`;
+      return { form: "git rebase", message: `git rebase is not available: ${depth}, single-branch. Keep committing on the current branch; its PR targets ${ctx.baseRef}.` };
     case "cherry-pick":
-      return `git cherry-pick is not available: ${depth}, so other commits are not present. Make the change with the edit tool and commit it.`;
+      return { form: "git cherry-pick", message: `git cherry-pick is not available: ${depth}, so other commits are not present. Make the change with the edit tool and commit it.` };
     case "worktree":
-      return "git worktree is not available: a workspace is already one isolated branch. Call open_workspace again for a second branch.";
+      return { form: "git worktree", message: "git worktree is not available: a workspace is already one isolated branch. Call open_workspace again for a second branch." };
     case "merge-base":
-      return `git merge-base is not available; the merge base is the workspace base, ${ctx.baseRef} at ${ctx.baseSha}.`;
+      return { form: "git merge-base", message: `git merge-base is not available; the merge base is the workspace base, ${ctx.baseRef} at ${ctx.baseSha}.` };
     default:
       return undefined;
   }

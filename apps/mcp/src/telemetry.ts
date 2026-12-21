@@ -32,3 +32,87 @@ export function logCostEvent(payload: CostTelemetryEvent): void {
 
   console.log(JSON.stringify(record));
 }
+
+/**
+ * Routing telemetry: what each MCP tool call needed, judged per workspace by
+ * `pnpm telemetry:report`. Events are JSON lines on the Worker log, like cost
+ * events, and never carry tokens, file contents or full command lines: only the
+ * documented fields below, whose values are fixed labels, ids and binary names.
+ */
+export type ToolCallClass = "edge" | "machine_needed" | "unsupported" | "verify";
+
+export type UnsupportedFamily = "git" | "gh" | "rg";
+
+/** Something a bash call ran into, reported by whoever served it (the DO or the Worker). */
+export type CallSignal =
+  | { readonly kind: "machine_needed"; readonly binary: string }
+  | { readonly kind: "unsupported"; readonly family: UnsupportedFamily; readonly form: string }
+  | { readonly kind: "verify" }
+  | { readonly kind: "pull_request" };
+
+export type RoutingEvent =
+  | {
+      readonly event: "tool.call";
+      readonly organizationId: string;
+      readonly workspaceId?: string;
+      readonly tool: string;
+      readonly class: ToolCallClass;
+      /** For `machine_needed`: the heavy binary, e.g. `pnpm`. */
+      readonly binary?: string;
+      /** For `unsupported`: the command family and the refused form, e.g. `git` and `git show <ref>:<path>`. */
+      readonly family?: UnsupportedFamily;
+      readonly form?: string;
+      readonly isError: boolean;
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly event: "verify.started";
+      readonly organizationId: string;
+      readonly workspaceId: string;
+      readonly target: string;
+    }
+  | {
+      readonly event: "verify.finished";
+      readonly organizationId: string;
+      readonly workspaceId: string;
+      readonly status: string;
+      readonly resumed: boolean;
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly event: "workspace.pull_request";
+      readonly organizationId: string;
+      readonly workspaceId: string;
+    };
+
+export function logRoutingEvent(payload: RoutingEvent): void {
+  console.log(JSON.stringify({ timestamp: new Date().toISOString(), origin: "mcp", ...payload }));
+}
+
+export interface CallClassification {
+  readonly class: ToolCallClass;
+  readonly binary?: string;
+  readonly family?: UnsupportedFamily;
+  readonly form?: string;
+}
+
+/**
+ * One class per call. A call that needed a machine is `machine_needed` whatever
+ * else it did, then `unsupported`, then `verify`; everything else was served by
+ * the Edge VFS. The first signal of the winning kind supplies the detail.
+ */
+export function classifyCall(signals: ReadonlyArray<CallSignal>): CallClassification {
+  for (const signal of signals) {
+    if (signal.kind === "machine_needed") {
+      return { class: "machine_needed", binary: signal.binary };
+    }
+  }
+
+  for (const signal of signals) {
+    if (signal.kind === "unsupported") {
+      return { class: "unsupported", family: signal.family, form: signal.form };
+    }
+  }
+
+  return { class: signals.some((signal) => signal.kind === "verify") ? "verify" : "edge" };
+}

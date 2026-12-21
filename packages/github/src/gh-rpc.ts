@@ -83,8 +83,17 @@ function getGhHelpText(): string {
   ].join("\n");
 }
 
-function hasAnyFlag(parsed: ParsedFlags, names: ReadonlyArray<string>): string | undefined {
+function findFlag(parsed: ParsedFlags, names: ReadonlyArray<string>): string | undefined {
   return names.find((name) => parsed.flags.has(name) || parsed.boolFlags.has(name));
+}
+
+/**
+ * A refused gh form: `form` is a short label for telemetry (the flag, never its
+ * value or the command line), `message` is the line the model reads.
+ */
+export interface GhRefusal {
+  readonly form: string;
+  readonly message: string;
 }
 
 /**
@@ -92,39 +101,66 @@ function hasAnyFlag(parsed: ParsedFlags, names: ReadonlyArray<string>): string |
  * parsed as a no-op and the command answers in a different shape than asked
  * (`--json` prints the text view), so refuse and name what works instead.
  */
-export function unsupportedGhForm(args: ReadonlyArray<string>, repo: string): string | undefined {
+export function unsupportedGhForm(args: ReadonlyArray<string>, repo: string): GhRefusal | undefined {
   const parsed = parseGhArgs(args);
-  const isApi = parsed.positionals[0] === "api";
 
-  if (isApi) {
-    if (hasAnyFlag(parsed, ["--jq", "-q", "--template", "-t"])) {
-      return "gh api --jq/--template is not supported; pipe instead: gh api <endpoint> | jq '<filter>'";
+  if (parsed.positionals[0] === "api") {
+    const jq = findFlag(parsed, ["--jq", "-q", "--template", "-t"]);
+
+    if (jq) {
+      return { form: `gh api ${jq}`, message: "gh api --jq/--template is not supported; pipe instead: gh api <endpoint> | jq '<filter>'" };
     }
 
-    if (hasAnyFlag(parsed, ["-f", "-F", "--field", "--raw-field", "--input"])) {
-      return `gh api is read-only (GET) here and ignores fields; put query parameters in the endpoint, e.g. gh api 'repos/${repo}/pulls?state=closed&per_page=50'`;
+    const field = findFlag(parsed, ["-f", "-F", "--field", "--raw-field", "--input"]);
+
+    if (field) {
+      return {
+        form: `gh api ${field}`,
+        message: `gh api is read-only (GET) here and ignores fields; put query parameters in the endpoint, e.g. gh api 'repos/${repo}/pulls?state=closed&per_page=50'`,
+      };
     }
 
-    if (hasAnyFlag(parsed, ["--paginate", "--slurp"])) {
-      return "gh api --paginate is not supported; request pages explicitly with ?per_page=100&page=<n>";
+    const paginate = findFlag(parsed, ["--paginate", "--slurp"]);
+
+    if (paginate) {
+      return { form: `gh api ${paginate}`, message: "gh api --paginate is not supported; request pages explicitly with ?per_page=100&page=<n>" };
     }
 
-    if (hasAnyFlag(parsed, ["-H", "--header", "-i", "--include"])) {
-      return "gh api custom headers are not supported; responses are always the JSON body. For raw file content: gh api <contents endpoint> | jq -r .content | base64 -d";
+    const header = findFlag(parsed, ["-H", "--header", "-i", "--include"]);
+
+    if (header) {
+      return {
+        form: `gh api ${header}`,
+        message: "gh api custom headers are not supported; responses are always the JSON body. For raw file content: gh api <contents endpoint> | jq -r .content | base64 -d",
+      };
     }
 
     return undefined;
   }
 
-  if (hasAnyFlag(parsed, ["--json", "--jq", "-q", "--template"])) {
-    return `gh --json/--jq is not supported; these commands print fixed text. For structured data use gh api with jq, e.g. gh api repos/${repo}/pulls/<number> | jq '.title'`;
+  const json = findFlag(parsed, ["--json", "--jq", "-q", "--template"]);
+
+  if (json) {
+    return {
+      form: `gh ${json}`,
+      message: `gh --json/--jq is not supported; these commands print fixed text. For structured data use gh api with jq, e.g. gh api repos/${repo}/pulls/<number> | jq '.title'`,
+    };
   }
 
-  if (hasAnyFlag(parsed, ["--web", "-w"])) {
-    return "gh --web cannot open a browser here; drop --web for the text view.";
+  const web = findFlag(parsed, ["--web", "-w"]);
+
+  if (web) {
+    return { form: `gh ${web}`, message: "gh --web cannot open a browser here; drop --web for the text view." };
   }
 
   return undefined;
+}
+
+/** `gh pr create`: the call that ends a workspace in a pull request when it succeeds. */
+export function isPullRequestCreate(args: ReadonlyArray<string>): boolean {
+  const [group, subcommand] = parseGhArgs(args).positionals;
+
+  return group === "pr" && subcommand === "create";
 }
 
 export async function runGhRpcCommand(
@@ -146,7 +182,7 @@ export async function runGhRpcCommand(
   const unsupported = unsupportedGhForm(request.args, repoId.fullName);
 
   if (unsupported) {
-    return { stdout: "", stderr: `${unsupported}\n`, exitCode: 1 };
+    return { stdout: "", stderr: `${unsupported.message}\n`, exitCode: 1 };
   }
 
   const [group, subcommand, ...rest] = parsed.positionals;

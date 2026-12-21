@@ -30,14 +30,14 @@ import {
   type WorkspaceMetadata,
 } from "@devspace/core";
 import { createDb, workspace } from "@devspace/db";
-import { createGitHubGateway, type GitHubGateway } from "@devspace/github";
+import { createGitHubGateway, isPullRequestCreate, unsupportedGhForm, type GitHubGateway } from "@devspace/github";
 import { eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { Bash, defineCommand, type Command, type IFileSystem } from "just-bash";
 import type { WorkerEnv } from "./env.ts";
 import { unsupportedGitForm } from "./git-guidance.ts";
 import { runRg } from "./rg-shim.ts";
-import { logCostEvent } from "./telemetry.ts";
+import { logCostEvent, type CallSignal } from "./telemetry.ts";
 import type {
   DestroyWorkspaceRpcResult,
   DiffRpcResult,
@@ -82,16 +82,16 @@ type DirtyBaselineRow = {
   readonly base_content: string | null;
 };
 
-function createRedirectCommands(): Command[] {
+function createRedirectCommands(onSignal: (signal: CallSignal) => void): Command[] {
   const commands: Command[] = [];
 
   for (const binaryName of HEAVY_BINARY_NAMES) {
     commands.push(
-      defineCommand(binaryName, async (args) => ({
-        stdout: "",
-        stderr: `${formatHeavyBinaryRedirect(binaryName, args)}\n`,
-        exitCode: 127,
-      })),
+      defineCommand(binaryName, async (args) => {
+        onSignal({ kind: "machine_needed", binary: binaryName });
+
+        return { stdout: "", stderr: `${formatHeavyBinaryRedirect(binaryName, args)}\n`, exitCode: 127 };
+      }),
     );
   }
 
@@ -670,20 +670,23 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     githubToken: string | undefined,
     onMutate: () => void,
     onBranchMaybeChanged: () => void,
+    onSignal: (signal: CallSignal) => void,
   ): Command[] {
     const computer = this.getComputer();
     const rawGitCmd = defineGitCommand(computer);
 
     const gitCommand = defineCommand("git", async (args, bashCtx) => {
-      const guidance = await unsupportedGitForm(args, {
+      const refusal = await unsupportedGitForm(args, {
         repo: meta.repo,
         baseRef: meta.baseRef,
         baseSha: meta.baseSha,
         isPath: (arg) => this.fsExists(arg.startsWith("/") ? arg : `${bashCtx.cwd}/${arg}`),
       });
 
-      if (guidance) {
-        return { stdout: "", stderr: `${guidance}\n`, exitCode: 1 };
+      if (refusal) {
+        onSignal({ kind: "unsupported", family: "git", form: refusal.form });
+
+        return { stdout: "", stderr: `${refusal.message}\n`, exitCode: 1 };
       }
 
       const subcommand = args[0] ?? "";
@@ -744,8 +747,8 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       return execResult;
     });
 
-    const rgCommand = defineCommand("rg", (args, bashCtx) =>
-      runRg(
+    const rgCommand = defineCommand("rg", async (args, bashCtx) => {
+      const result = await runRg(
         {
           kind: async (path) => {
             const stat = await this.fsStatOrNull(path);
@@ -756,8 +759,14 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           find: (directory, pattern, exclude, limit) => computer.fs.find(directory, pattern, { exclude, limit }),
         },
         { args, cwd: bashCtx.cwd, stdin: utf8FromLatin1Bytes(String(bashCtx.stdin)), maxMatches: MAX_RG_MATCHES },
-      ),
-    );
+      );
+
+      if (result.unsupported) {
+        onSignal({ kind: "unsupported", family: "rg", form: result.unsupported });
+      }
+
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+    });
 
     const nlCommand = defineCommand("nl", async (args, bashCtx) => {
       const fileArgs: string[] = [];
@@ -794,6 +803,14 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     });
 
     const ghCommand = defineCommand("gh", async (args, bashCtx) => {
+      const refusal = unsupportedGhForm(args, meta.repo);
+
+      if (refusal) {
+        onSignal({ kind: "unsupported", family: "gh", form: refusal.form });
+
+        return { stdout: "", stderr: `${refusal.message}\n`, exitCode: 1 };
+      }
+
       if (!github) {
         return {
           stdout: "",
@@ -817,6 +834,10 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       if (result._tag === "Failure") {
         return { stdout: "", stderr: `gh failed: ${String(result.cause)}\n`, exitCode: 1 };
+      }
+
+      if (result.value.exitCode === 0 && isPullRequestCreate(args)) {
+        onSignal({ kind: "pull_request" });
       }
 
       return result.value;
@@ -859,7 +880,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       };
     });
 
-    return [gitCommand, rgCommand, nlCommand, ghCommand, devspaceCommand, ...createRedirectCommands()];
+    return [gitCommand, rgCommand, nlCommand, ghCommand, devspaceCommand, ...createRedirectCommands(onSignal)];
   }
 
   public async open(input: OpenWorkspaceRpcInput): Promise<OpenWorkspaceRpcResult> {
@@ -1393,6 +1414,8 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       let mutated = false;
       let branchMaybeChanged = false;
+      // Reported to the Worker, which emits the call's telemetry; nothing is stored here.
+      const signals: CallSignal[] = [];
       const github = input.githubToken ? createGitHubGateway(input.githubToken) : null;
 
       const bash = new Bash({
@@ -1409,6 +1432,9 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           },
           () => {
             branchMaybeChanged = true;
+          },
+          (signal) => {
+            signals.push(signal);
           },
         ),
         env: {
@@ -1437,6 +1463,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         stdout: result.stdout,
         stderr: result.stderr,
         exitCode: result.exitCode,
+        signals,
       };
     });
   }

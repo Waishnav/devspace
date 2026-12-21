@@ -4,6 +4,7 @@ import type {
   WorkspaceDiffSummary,
   WorkspaceMetadata,
 } from "@devspace/core";
+import type { CallSignal } from "./telemetry.ts";
 
 export type RpcErrorStatus = 400 | 403 | 404 | 409 | 413 | 500 | 503;
 
@@ -114,6 +115,8 @@ export interface ExecBashRpcInput {
 export type ExecBashRpcResult =
   | ({
       readonly ok: true;
+      /** What the command ran into, for the Worker's routing telemetry. */
+      readonly signals: ReadonlyArray<CallSignal>;
     } & BashExecutionOutput)
   | RpcErrorResult;
 

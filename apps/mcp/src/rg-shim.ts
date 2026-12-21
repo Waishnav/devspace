@@ -55,6 +55,8 @@ export interface RgResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number;
+  /** Set when the call was refused as unsupported: a short label such as `rg -U`, never the arguments. */
+  readonly unsupported?: string;
 }
 
 /** ripgrep's own definitions (`rg --type-list`) for the types agents use. */
@@ -105,7 +107,15 @@ interface RgQuery {
   readonly exclude: ReadonlyArray<string>;
 }
 
-class RgUsageError extends Error {}
+/** A refused invocation. `unsupported` labels a form the shim cannot serve, as opposed to a malformed one. */
+class RgUsageError extends Error {
+  constructor(
+    message: string,
+    readonly unsupported?: string,
+  ) {
+    super(message);
+  }
+}
 
 const BOOL_SHORT = new Map([
   ["i", "--ignore-case"],
@@ -152,6 +162,7 @@ const VALUE_LONG = new Set(VALUE_SHORT.values());
 function refuse(flag: string): never {
   throw new RgUsageError(
     `rg: ${flag} is not supported by the workspace rg. Supported: -i -F -w -v -n -N -o -l -c -q -A/-B/-C <n> -e <pattern> -m <n> -g <glob> -t <type> --hidden --files.`,
+    `rg ${flag}`,
   );
 }
 
@@ -182,7 +193,7 @@ function tokenize(args: ReadonlyArray<string>) {
 
       if (BOOL_LONG.has(name)) {
         if (eq !== -1) {
-          refuse(arg);
+          refuse(`${name}=`);
         }
 
         flags.push([name, ""]);
@@ -237,7 +248,7 @@ function tokenize(args: ReadonlyArray<string>) {
 /** Translates a ripgrep (gitignore-style) glob into a VFS glob relative to the search root. */
 function toVfsGlob(glob: string): string {
   if (glob.endsWith("/")) {
-    throw new RgUsageError(`rg: directory-only glob '${glob}' is not supported; drop the trailing slash.`);
+    throw new RgUsageError(`rg: directory-only glob '${glob}' is not supported; drop the trailing slash.`, "rg -g <dir>/");
   }
 
   if (glob.startsWith("/")) {
@@ -294,6 +305,7 @@ function parseQuery(args: ReadonlyArray<string>): RgQuery {
         if (!globs) {
           throw new RgUsageError(
             `rg: file type '${value}' is not known to the workspace rg. Known: ${[...RG_TYPES.keys()].join(", ")}; or use -g '*.ext'.`,
+            "rg -t <unknown type>",
           );
         }
 
@@ -315,6 +327,7 @@ function parseQuery(args: ReadonlyArray<string>): RgQuery {
   if (includes.length > 1) {
     throw new RgUsageError(
       "rg: only one -g/-t inclusion filter is supported per call; run rg once per filter (exclusions with -g '!glob' may repeat).",
+      "rg several -g/-t includes",
     );
   }
 
@@ -327,7 +340,9 @@ function parseQuery(args: ReadonlyArray<string>): RgQuery {
   ).filter(([flag]) => seen.has(flag));
 
   if (modes.length > 1) {
-    throw new RgUsageError(`rg: ${modes.map(([flag]) => flag).join(" and ")} cannot be combined here; pick one.`);
+    const combined = modes.map(([flag]) => flag);
+
+    throw new RgUsageError(`rg: ${combined.join(" and ")} cannot be combined here; pick one.`, `rg ${combined.join(" ")}`);
   }
 
   const mode: OutputMode = seen.has("--quiet") ? "quiet" : (modes[0]?.[1] ?? "lines");
@@ -335,11 +350,13 @@ function parseQuery(args: ReadonlyArray<string>): RgQuery {
   const hasContext = before !== undefined || after !== undefined || context !== undefined;
 
   if (mode === "only-matching" && invert) {
-    throw new RgUsageError("rg: -o cannot be combined with -v here.");
+    throw new RgUsageError("rg: -o cannot be combined with -v here.", "rg -o -v");
   }
 
   if (hasContext && (mode === "only-matching" || maxCount !== undefined)) {
-    throw new RgUsageError(`rg: ${mode === "only-matching" ? "-o" : "-m"} cannot be combined with -A/-B/-C here.`);
+    const flag = mode === "only-matching" ? "-o" : "-m";
+
+    throw new RgUsageError(`rg: ${flag} cannot be combined with -A/-B/-C here.`, `rg ${flag} with context`);
   }
 
   const listFiles = seen.has("--files");
@@ -352,7 +369,10 @@ function parseQuery(args: ReadonlyArray<string>): RgQuery {
 
   // ripgrep anchors a glob containing `/` to the cwd, not to each searched path.
   if (hasAnchoredGlob && paths.length > 0) {
-    throw new RgUsageError("rg: a -g glob containing '/' cannot be combined with path arguments here; use a basename glob such as '*.ts', or drop the paths.");
+    throw new RgUsageError(
+      "rg: a -g glob containing '/' cannot be combined with path arguments here; use a basename glob such as '*.ts', or drop the paths.",
+      "rg -g <glob with /> with paths",
+    );
   }
 
   if (!listFiles && patterns.length === 0) {
@@ -673,7 +693,7 @@ export async function runRg(workspace: RgWorkspace, invocation: RgInvocation): P
     query = parseQuery(invocation.args);
   } catch (err) {
     if (err instanceof RgUsageError) {
-      return { stdout: "", stderr: `${err.message}\n`, exitCode: 2 };
+      return { stdout: "", stderr: `${err.message}\n`, exitCode: 2, unsupported: err.unsupported };
     }
 
     throw err;
@@ -704,7 +724,7 @@ export async function runRg(workspace: RgWorkspace, invocation: RgInvocation): P
     );
 
     if (query.before > 0 || query.after > 0) {
-      return { stdout: "", stderr: "rg: -A/-B/-C on piped input is not supported here.\n", exitCode: 2 };
+      return { stdout: "", stderr: "rg: -A/-B/-C on piped input is not supported here.\n", exitCode: 2, unsupported: "rg context on stdin" };
     }
 
     const lines = formatLines(query, matches.length > 0 ? [{ display: "<stdin>", matches }] : [], false, matcher);

@@ -1,0 +1,181 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import { computeRoutingReport, median, parseReportEvents, type ReportEvent } from "../src/routing-report.ts";
+
+const T0 = Date.parse("2026-12-01T00:00:00.000Z");
+const WORKSPACES = ["ws_a", "ws_b", "ws_c"];
+const BINARIES = ["pnpm", "tsc", "cargo"];
+const FORMS = ["git grep", "rg -U", "gh --json"];
+
+const callArb = fc.record({
+  kind: fc.constant("call" as const),
+  workspaceId: fc.option(fc.constantFrom(...WORKSPACES), { nil: undefined, freq: 8 }),
+  class: fc.constantFrom("edge", "edge", "machine_needed", "unsupported", "verify"),
+  binary: fc.constantFrom(...BINARIES),
+  form: fc.constantFrom(...FORMS),
+  // Gaps around the 5-minute idle threshold, plus equal timestamps.
+  gapMs: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 20_000 }), fc.integer({ min: 290_000, max: 310_000 }), fc.integer({ min: 600_000, max: 3_600_000 })),
+});
+
+const otherArb = fc.record({
+  kind: fc.constantFrom("verify.started" as const, "verify.finished" as const, "workspace.pull_request" as const),
+  workspaceId: fc.constantFrom(...WORKSPACES),
+  status: fc.constantFrom("passed", "failed", "push_failed"),
+  gapMs: fc.integer({ min: 0, max: 60_000 }),
+});
+
+const streamArb = fc.array(fc.oneof({ arbitrary: callArb, weight: 4 }, { arbitrary: otherArb, weight: 1 }), { maxLength: 60 });
+
+type ArbitraryValue<A> = A extends fc.Arbitrary<infer T> ? T : never;
+
+type Generated = ArbitraryValue<typeof streamArb>[number];
+
+/** Log lines as logRoutingEvent writes them, with a running clock. */
+function toLines(stream: ReadonlyArray<Generated>): string[] {
+  let clock = T0;
+
+  return stream.map((item) => {
+    clock += item.gapMs;
+    const timestamp = new Date(clock).toISOString();
+
+    if (item.kind === "call") {
+      return JSON.stringify({
+        timestamp,
+        origin: "mcp",
+        event: "tool.call",
+        organizationId: "org_x",
+        // Undefined fields are dropped by JSON.stringify, as in logRoutingEvent.
+        workspaceId: item.workspaceId,
+        tool: "bash",
+        class: item.class,
+        binary: item.class === "machine_needed" ? item.binary : undefined,
+        family: item.class === "unsupported" ? "git" : undefined,
+        form: item.class === "unsupported" ? item.form : undefined,
+        isError: false,
+        elapsedMs: 3,
+      });
+    }
+
+    return JSON.stringify({
+      timestamp,
+      origin: "mcp",
+      event: item.kind,
+      organizationId: "org_x",
+      workspaceId: item.workspaceId,
+      status: item.kind === "verify.finished" ? item.status : undefined,
+      resumed: item.kind === "verify.finished" ? false : undefined,
+      target: item.kind === "verify.started" ? "all" : undefined,
+    });
+  });
+}
+
+/** The definitions in routing-report.ts, computed the plain way over the generated stream. */
+function reference(stream: ReadonlyArray<Generated>) {
+  let clock = T0;
+
+  const timed = stream.map((item) => {
+    clock += item.gapMs;
+
+    return { ...item, at: clock };
+  });
+
+  const ids = [...new Set(timed.flatMap((item) => (item.workspaceId ? [item.workspaceId] : [])))].sort();
+
+  const workspaces = ids.map((id) => {
+    const calls = timed.filter((item) => item.kind === "call" && item.workspaceId === id);
+    let active = 0;
+    let activeBefore = 0;
+    let firstMachine: number | null = null;
+
+    calls.forEach((call, index) => {
+      if (index > 0) {
+        const gap = call.at - (calls[index - 1]?.at ?? call.at);
+        const counted = gap > 5 * 60 * 1000 ? 0 : gap;
+        active += counted;
+
+        if (firstMachine === null) {
+          activeBefore += counted;
+        }
+      }
+
+      if (firstMachine === null && call.kind === "call" && call.class === "machine_needed") {
+        firstMachine = index;
+      }
+    });
+
+    return {
+      workspaceId: id,
+      calls: calls.length,
+      callsBeforeFirstMachine: firstMachine,
+      activeMs: active,
+      activeShareBeforeFirstMachine: firstMachine === null || active === 0 ? null : activeBefore / active,
+      verifyRuns: timed.filter((item) => item.kind === "verify.started" && item.workspaceId === id).length,
+      endedInPullRequest: timed.some((item) => item.kind === "workspace.pull_request" && item.workspaceId === id),
+    };
+  });
+
+  const needing = workspaces.filter((workspace) => workspace.callsBeforeFirstMachine !== null);
+
+  return {
+    workspaces,
+    calls: timed.filter((item) => item.kind === "call").length,
+    medianCalls: median(needing.map((workspace) => workspace.callsBeforeFirstMachine ?? 0)),
+    medianShare: median(needing.flatMap((workspace) => workspace.activeShareBeforeFirstMachine ?? [])),
+    verifyRuns: timed.filter((item) => item.kind === "verify.started").length,
+    endedInPr: workspaces.filter((workspace) => workspace.endedInPullRequest).length,
+  };
+}
+
+function project(events: ReadonlyArray<ReportEvent>) {
+  const report = computeRoutingReport(events);
+
+  return {
+    workspaces: report.workspaces.map(({ byClass: _byClass, ...rest }) => rest),
+    calls: report.overall.calls,
+    medianCalls: report.overall.medianCallsBeforeFirstMachine,
+    medianShare: report.overall.medianActiveShareBeforeFirstMachine,
+    verifyRuns: report.overall.verifyRuns,
+    endedInPr: report.overall.workspacesEndedInPullRequest,
+  };
+}
+
+const noiseArb = fc.oneof(
+  fc.constant("[wrangler:info] Ready on http://127.0.0.1:8787"),
+  fc.constant('{"timestamp":"2026-12-01T00:00:00.000Z","event":"workspace.hydrate_snapshot.ready","origin":"rpc"}'),
+  fc.constant('{"event":"tool.call","class":"edge"}'),
+  fc.constant('{"timestamp":"2026-12-01T00:00:00.000Z","event":"tool.call","class":"teleport"}'),
+  fc.constant("{not json"),
+  fc.constant(""),
+  fc.string(),
+);
+
+describe("routing report", () => {
+  it("equals the reference computation for generated event streams", () => {
+    fc.assert(
+      fc.property(streamArb, (stream) => {
+        expect(project(parseReportEvents(toLines(stream).join("\n")))).toEqual(reference(stream));
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("is unchanged by interleaved unrelated log lines, prefixes and line endings", () => {
+    fc.assert(
+      fc.property(streamArb, fc.array(fc.tuple(fc.nat(), noiseArb)), fc.boolean(), (stream, noise, crlf) => {
+        const lines = toLines(stream);
+        const noisy = lines.map((line, index) => (index % 3 === 0 ? `[mcp] ${line}` : line));
+
+        for (const [position, junk] of noise) {
+          noisy.splice(position % (noisy.length + 1), 0, junk);
+        }
+
+        expect(project(parseReportEvents(noisy.join(crlf ? "\r\n" : "\n")))).toEqual(project(parseReportEvents(lines.join("\n"))));
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("reports machine-on share as unavailable until machine lifecycle events exist", () => {
+    expect(computeRoutingReport([]).overall.machineOnShare).toBe("unavailable");
+  });
+});
