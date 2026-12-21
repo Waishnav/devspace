@@ -1,0 +1,321 @@
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { HandoffFile, SkippedFile, HandoffOutFile, WorktreeSummary } from "@devspace/core";
+import { z } from "zod";
+import { captureChanges, snapshotTree } from "./changes.ts";
+import { git, gitText } from "./git.ts";
+import { KeyedMutex } from "./mutex.ts";
+import { resolveContained } from "./paths.ts";
+import { RunnerError } from "./errors.ts";
+
+export const MAX_WORKTREES = 10;
+const POOL_LOCK = "\0pool";
+
+const WorktreeState = z.object({
+  baseSha: z.string(),
+  /** Tree hash of the worktree right after `handoff_in`: what `handoff_out` diffs against. */
+  baselineTree: z.string(),
+  /** Tree hash the edge is known to hold: the baseline, or the last complete `handoff_out`. */
+  syncedTree: z.string(),
+  lastUsedAt: z.number(),
+});
+
+type WorktreeState = z.infer<typeof WorktreeState>;
+
+const PoolStateFile = z.object({
+  version: z.literal(1),
+  worktrees: z.record(z.string(), WorktreeState),
+});
+
+type PoolStateFile = z.infer<typeof PoolStateFile>;
+
+export interface HandoffOutResult {
+  readonly baseSha: string;
+  readonly files: HandoffOutFile[];
+  readonly skipped: SkippedFile[];
+  readonly totalBytes: number;
+}
+
+export interface WorktreePoolOptions {
+  readonly maxWorktrees?: number;
+  readonly now?: () => number;
+  /** True while a command is running in the workspace; busy worktrees are never pruned. */
+  readonly isBusy?: (workspaceId: string) => boolean;
+}
+
+/**
+ * Per-workspace Git worktrees under `<repo>/.devspace/worktrees/<id>`.
+ *
+ * State survives runner restarts in `.devspace/state.json`. Pruning is
+ * exact rather than flag-based: a worktree may go only when its current
+ * non-ignored content hashes to the tree the edge already holds, so changes
+ * made by any means (file ops, commands, a restart in between) are never lost.
+ */
+export class WorktreePool {
+  readonly repoRoot: string;
+  private readonly stateDir: string;
+  private readonly maxWorktrees: number;
+  private readonly now: () => number;
+  private readonly isBusy: (workspaceId: string) => boolean;
+  private readonly locks = new KeyedMutex();
+  private state: Record<string, WorktreeState>;
+
+  private constructor(repoRoot: string, state: Record<string, WorktreeState>, options: WorktreePoolOptions) {
+    this.repoRoot = repoRoot;
+    this.stateDir = path.join(repoRoot, ".devspace");
+    this.state = state;
+    this.maxWorktrees = options.maxWorktrees ?? MAX_WORKTREES;
+    this.now = options.now ?? Date.now;
+    this.isBusy = options.isBusy ?? (() => false);
+  }
+
+  static async open(repoDir: string, options: WorktreePoolOptions = {}): Promise<WorktreePool> {
+    const repoRoot = await gitText(["rev-parse", "--show-toplevel"], { cwd: repoDir });
+    const stateDir = path.join(repoRoot, ".devspace");
+    await mkdir(path.join(stateDir, "worktrees"), { recursive: true });
+    await excludeStateDir(repoRoot);
+
+    let worktrees: Record<string, WorktreeState> = {};
+
+    try {
+      const parsed = PoolStateFile.safeParse(JSON.parse(await readFile(path.join(stateDir, "state.json"), "utf8")));
+
+      if (parsed.success) {
+        worktrees = parsed.data.worktrees;
+      }
+    } catch {
+      // Missing or unreadable state: start empty. Worktree directories without
+      // state are left untouched rather than guessed about.
+    }
+
+    const pool = new WorktreePool(repoRoot, worktrees, options);
+
+    for (const id of Object.keys(worktrees)) {
+      if (!(await isDirectory(pool.worktreePath(id)))) {
+        delete pool.state[id];
+      }
+    }
+
+    await pool.save();
+
+    return pool;
+  }
+
+  worktreePath(workspaceId: string): string {
+    return path.join(this.stateDir, "worktrees", workspaceId);
+  }
+
+  has(workspaceId: string): boolean {
+    return workspaceId in this.state;
+  }
+
+  /** The worktree directory for a workspace that has had a `handoff_in`. */
+  require(workspaceId: string): string {
+    if (!this.has(workspaceId)) {
+      throw new RunnerError("unknown_workspace", `No worktree for workspace "${workspaceId}"; send handoff_in first.`);
+    }
+
+    return this.worktreePath(workspaceId);
+  }
+
+  touch(workspaceId: string): void {
+    const entry = this.state[workspaceId];
+
+    if (entry) {
+      this.state[workspaceId] = { ...entry, lastUsedAt: this.now() };
+    }
+  }
+
+  /** Serializes mutations of one workspace (handoffs, writes, edits). */
+  withWorkspace<T>(workspaceId: string, task: () => Promise<T>): Promise<T> {
+    return this.locks.run(workspaceId, task);
+  }
+
+  async summaries(): Promise<WorktreeSummary[]> {
+    const summaries: WorktreeSummary[] = [];
+
+    for (const [workspaceId, entry] of Object.entries(this.state)) {
+      summaries.push({
+        workspaceId,
+        baseSha: entry.baseSha,
+        handedOut: await this.isSynced(workspaceId).catch(() => false),
+        lastUsedAt: entry.lastUsedAt,
+      });
+    }
+
+    return summaries;
+  }
+
+  async handoffIn(input: {
+    readonly workspaceId: string;
+    readonly baseSha: string;
+    readonly files: ReadonlyArray<HandoffFile>;
+  }): Promise<{ created: boolean; applied: number }> {
+    return this.withWorkspace(input.workspaceId, async () => {
+      await this.ensureCommit(input.baseSha);
+      const worktree = this.worktreePath(input.workspaceId);
+      const exists = this.has(input.workspaceId) && (await isDirectory(worktree));
+
+      if (exists) {
+        // The edge owns the files while the Codespace sleeps, so its handoff
+        // replaces whatever the worktree held. Ignored files (node_modules,
+        // build caches) are kept: they are what makes a warm worktree warm.
+        await git(["checkout", "--detach", "--force", input.baseSha], { cwd: worktree });
+        await git(["clean", "-fdq"], { cwd: worktree });
+      } else {
+        // Creation is serialized across workspaces so two new workspaces
+        // cannot both claim the last free slot.
+        await this.locks.run(POOL_LOCK, async () => {
+          await this.makeRoom(input.workspaceId);
+          await git(["worktree", "prune"], { cwd: this.repoRoot });
+          await rm(worktree, { recursive: true, force: true });
+          await git(["worktree", "add", "--detach", "--force", worktree, input.baseSha], { cwd: this.repoRoot });
+        });
+      }
+
+      for (const file of input.files) {
+        const target = await resolveContained(worktree, file.path);
+
+        if (file.content === null) {
+          await rm(target.absolute, { force: true, recursive: false });
+        } else {
+          await mkdir(path.dirname(target.absolute), { recursive: true });
+          await writeFile(target.absolute, file.content, "utf8");
+        }
+      }
+
+      const baselineTree = await snapshotTree(worktree);
+      this.state[input.workspaceId] = {
+        baseSha: input.baseSha,
+        baselineTree,
+        syncedTree: baselineTree,
+        lastUsedAt: this.now(),
+      };
+      await this.save();
+
+      return { created: !exists, applied: input.files.length };
+    });
+  }
+
+  async handoffOut(workspaceId: string): Promise<HandoffOutResult> {
+    return this.withWorkspace(workspaceId, async () => {
+      const worktree = this.require(workspaceId);
+      const entry = this.state[workspaceId];
+
+      if (!entry) {
+        throw new RunnerError("unknown_workspace", `No worktree for workspace "${workspaceId}".`);
+      }
+
+      const captured = await captureChanges(worktree, entry.baselineTree);
+
+      // Only a complete handoff moves the synced marker; a partial one leaves
+      // the worktree unprunable so the skipped changes survive.
+      this.state[workspaceId] = {
+        ...entry,
+        lastUsedAt: this.now(),
+        syncedTree: captured.skipped.length === 0 ? captured.tree : entry.syncedTree,
+      };
+      await this.save();
+
+      return {
+        baseSha: entry.baseSha,
+        files: captured.files,
+        skipped: captured.skipped,
+        totalBytes: captured.totalBytes,
+      };
+    });
+  }
+
+  /** True when the worktree holds nothing the edge does not already have. */
+  async isSynced(workspaceId: string): Promise<boolean> {
+    const entry = this.state[workspaceId];
+
+    if (!entry) {
+      return false;
+    }
+
+    return (await snapshotTree(this.worktreePath(workspaceId))) === entry.syncedTree;
+  }
+
+  private async makeRoom(incoming: string): Promise<void> {
+    const ids = Object.keys(this.state).filter((id) => id !== incoming);
+
+    if (ids.length < this.maxWorktrees) {
+      return;
+    }
+
+    const byAge = ids.sort((left, right) => (this.state[left]?.lastUsedAt ?? 0) - (this.state[right]?.lastUsedAt ?? 0));
+    let excess = ids.length - this.maxWorktrees + 1;
+
+    for (const id of byAge) {
+      if (excess === 0) {
+        return;
+      }
+
+      if (this.isBusy(id) || this.locks.isLocked(id) || !(await this.isSynced(id).catch(() => false))) {
+        continue;
+      }
+
+      await this.remove(id);
+      excess -= 1;
+    }
+
+    if (excess > 0) {
+      throw new RunnerError(
+        "pool_full",
+        `All ${this.maxWorktrees} worktrees hold changes that have not been handed out; run handoff_out first.`,
+      );
+    }
+  }
+
+  private async remove(workspaceId: string): Promise<void> {
+    const worktree = this.worktreePath(workspaceId);
+    await git(["worktree", "remove", "--force", worktree], { cwd: this.repoRoot, okCodes: [0, 128] });
+    await rm(worktree, { recursive: true, force: true });
+    delete this.state[workspaceId];
+    await this.save();
+  }
+
+  private async ensureCommit(sha: string): Promise<void> {
+    const probe = () => git(["cat-file", "-e", `${sha}^{commit}`], { cwd: this.repoRoot, okCodes: [0, 1, 128] });
+
+    if ((await probe()).code === 0) {
+      return;
+    }
+
+    await git(["fetch", "--no-tags", "--quiet", "origin", sha], { cwd: this.repoRoot, okCodes: [0, 1, 128] });
+
+    if ((await probe()).code !== 0) {
+      throw new RunnerError("git_failed", `Commit ${sha} is not available in the Codespace and could not be fetched.`);
+    }
+  }
+
+  private async save(): Promise<void> {
+    const file = path.join(this.stateDir, "state.json");
+    const temp = `${file}.tmp`;
+    const body: PoolStateFile = { version: 1, worktrees: this.state };
+    await writeFile(temp, `${JSON.stringify(body, null, 2)}\n`, "utf8");
+    await rename(temp, file);
+  }
+}
+
+async function isDirectory(target: string): Promise<boolean> {
+  return stat(target).then(
+    (stats) => stats.isDirectory(),
+    () => false,
+  );
+}
+
+// `.devspace/` lives inside the user's checkout; keep it out of their status
+// without editing a tracked `.gitignore`.
+async function excludeStateDir(repoRoot: string): Promise<void> {
+  const excludeFile = path.resolve(repoRoot, await gitText(["rev-parse", "--git-path", "info/exclude"], { cwd: repoRoot }));
+  const current = await readFile(excludeFile, "utf8").catch(() => "");
+
+  if (current.split("\n").some((line) => line.trim() === "/.devspace/")) {
+    return;
+  }
+
+  await mkdir(path.dirname(excludeFile), { recursive: true });
+  await appendFile(excludeFile, `${current.length > 0 && !current.endsWith("\n") ? "\n" : ""}/.devspace/\n`, "utf8");
+}

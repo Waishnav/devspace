@@ -1,0 +1,40 @@
+# devspace-runner
+
+The daemon that serves DevSpace workspaces from inside a GitHub Codespace
+(`docs/v2-plan.md`, section 5, Mode 2). While the Codespace is awake it holds
+the authoritative copy of each workspace's files: one `handoff_in` on wake,
+one `handoff_out` before stop, and no sync around individual commands.
+
+It dials out to DevSpace over a WebSocket and never listens on a port. The
+wire protocol lives in `@devspace/core` (`runner-protocol.ts`) so the
+Durable Object on the other side parses the same frames.
+
+## Build
+
+```sh
+pnpm --filter @devspace/runner build   # -> dist/devspace-runner.mjs
+```
+
+The output is one self-contained ES module with no runtime dependencies
+beyond Node 22.19+ and `git`.
+
+## Run
+
+```sh
+DEVSPACE_RUNNER_TOKEN=... \
+CODESPACE_NAME=... GITHUB_REPOSITORY=owner/name \
+node devspace-runner.mjs
+```
+
+`CODESPACE_NAME` and `GITHUB_REPOSITORY` are set by GitHub inside every
+Codespace. Optional: `DEVSPACE_RUNNER_URL` (default
+`wss://mcp.devspace.run/api/runner/ws`; plain `ws://` only for localhost),
+`DEVSPACE_REPO_DIR` (default: the current directory), and
+`DEVSPACE_RUNNER_IDLE_MINUTES` (default 30).
+
+Worktrees live in `<repo>/.devspace/worktrees/<workspaceId>` (at most 10),
+with state in `<repo>/.devspace/state.json`. `.devspace/` is added to the
+repository's `info/exclude`, never to a tracked `.gitignore`.
+
+Commands run as `bash -lc` with `CI=true`, in their own process group, and
+without `DEVSPACE_RUNNER_TOKEN` in their environment.

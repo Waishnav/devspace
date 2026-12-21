@@ -1,0 +1,32 @@
+{
+  "name": "@devspace/runner",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "devspace-runner: the daemon that serves a DevSpace workspace from inside a GitHub Codespace.",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "bin": {
+    "devspace-runner": "./dist/devspace-runner.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@devspace/core": "workspace:*",
+    "effect": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.28.2",
+    "fast-check": "^4.10.2",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "ws": "8.21.0"
+  }
+}
