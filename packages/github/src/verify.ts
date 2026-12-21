@@ -3,6 +3,7 @@ import {
   DEVSPACE_VERIFY_WORKFLOW_PATH,
   MAX_CI_LOG_BYTES,
   MAX_VERIFY_WAIT_SECONDS,
+  VERIFY_SHADOW_REF_PREFIX,
   distillCiLog,
   extractCommandOutputTail,
   parseRepoFullName,
@@ -14,7 +15,7 @@ import { RequestError, type Octokit } from "octokit";
 import { z } from "zod";
 import type { VerifyDispatchInput } from "./types.ts";
 
-export type ShadowRefCleanup = "deleted" | "absent" | "kept";
+export type ShadowRefCleanup = "deleted" | "absent";
 
 /** Time as the verify loop sees it; tests substitute a virtual clock. */
 export interface VerifyClock {
@@ -404,37 +405,14 @@ export function createVerifyOperations(octokit: Octokit, clock: VerifyClock = re
     };
   };
 
-  /**
-   * Deletes a workspace's shadow branch, but only while its head is a commit `devspace verify`
-   * pushed (`verifyCommits`): the same name is the workspace's default working branch, so a branch
-   * someone pushed real work to is kept.
-   */
-  const deleteShadowRef = async (
-    repoFullName: string,
-    shadowRef: string,
-    verifyCommits: ReadonlySet<string>,
-  ): Promise<ShadowRefCleanup> => {
+  /** Deletes a verify shadow branch; one that is already gone counts as absent. */
+  const deleteShadowRef = async (repoFullName: string, shadowRef: string): Promise<ShadowRefCleanup> => {
     const repo = requireRepo(repoFullName);
     const branch = shadowRef.replace(/^refs\/heads\//, "");
 
-    if (!branch.startsWith("devspace/")) {
-      throw new Error(`Refusing to delete ${branch}: only devspace/* shadow branches are deleted.`);
-    }
-
-    let head: string;
-
-    try {
-      head = (await octokit.rest.git.getRef({ owner: repo.owner, repo: repo.name, ref: `heads/${branch}` })).data.object.sha;
-    } catch (err) {
-      if (toFailure(err instanceof Error ? err : String(err)).status === 404) {
-        return "absent";
-      }
-
-      throw err;
-    }
-
-    if (!verifyCommits.has(head)) {
-      return "kept";
+    // Only verify writes under this prefix, so nothing else can be deleted through here.
+    if (!branch.startsWith(VERIFY_SHADOW_REF_PREFIX)) {
+      throw new Error(`Refusing to delete ${branch}: only ${VERIFY_SHADOW_REF_PREFIX}* shadow branches are deleted.`);
     }
 
     try {
@@ -442,7 +420,7 @@ export function createVerifyOperations(octokit: Octokit, clock: VerifyClock = re
     } catch (err) {
       const { status } = toFailure(err instanceof Error ? err : String(err));
 
-      // 422 "Reference does not exist": deleted in between.
+      // 422 "Reference does not exist" (or 404): verify never pushed, or it is already deleted.
       if (status === 422 || status === 404) {
         return "absent";
       }

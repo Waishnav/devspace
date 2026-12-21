@@ -1,5 +1,6 @@
 import {
   MAX_VERIFY_RUNS_PER_ORG_PER_DAY,
+  verifyShadowRefFor,
   type AuthenticatedPrincipal,
   type BashExecutionOutput,
   type VerifyRunResult,
@@ -10,7 +11,6 @@ import { and, count, eq, gte } from "drizzle-orm";
 import { Effect } from "effect";
 import type { WorkerEnv } from "./env.ts";
 import { getRepoSettings } from "./repo-settings.ts";
-import { shadowRefFor } from "./shadow-branch.ts";
 import { VERIFY_USAGE, parseVerifyArgs, verifyCommandRefusal } from "./verify-args.ts";
 import { logCostEvent, logRoutingEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
@@ -343,7 +343,7 @@ async function resumeVerify(
   const run = polled.value;
 
   // A run id from another workspace or repository is GitHub-valid but not this workspace's result.
-  if (run.shadowRef.length > 0 && run.shadowRef !== shadowRefFor(metaRes.metadata.workspaceId)) {
+  if (run.shadowRef.length > 0 && run.shadowRef !== verifyShadowRefFor(metaRes.metadata.workspaceId)) {
     finished("resume_foreign_run");
 
     return {
@@ -454,7 +454,7 @@ async function runVerify(
     }
   }
 
-  const shadowRef = shadowRefFor(metadata.workspaceId);
+  const shadowRef = verifyShadowRefFor(metadata.workspaceId);
 
   const pushResult = await Effect.runPromiseExit(
     gateway.pushChangesToRef({
@@ -472,8 +472,8 @@ async function runVerify(
     return refuse("push_failed", `Failed to push shadow ref ${shadowRef}: ${String(pushResult.cause)}`);
   }
 
-  // Recorded before dispatch: the row counts toward the quota and tells shadow-branch cleanup
-  // that this commit is verify's, even if the dispatch then fails.
+  // Recorded before dispatch, so the run counts toward the quota and shows in history even if the
+  // dispatch then fails.
   const verifyRunId = `vr_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const commitSha = pushResult.value.commitSha;
 

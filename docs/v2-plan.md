@@ -127,9 +127,9 @@ On-demand, one-shot verification on the user's or team's existing GitHub Actions
 
 1. **Dispatch and matching mechanics:**
    - Worker calls `WorkspaceDO.getVerifyPayload(orgId)` (~5ms, returns metadata + only the `D` dirty files, capped at 100 files).
-   - Worker creates blobs, tree, and commit via GitHub Git Data API and force-updates ephemeral shadow branch `refs/heads/devspace/<workspace_id>`.
+   - Worker creates blobs, tree, and commit via GitHub Git Data API and force-updates ephemeral shadow branch `refs/heads/devspace-verify/<workspace_id>`. Only verify writes under `devspace-verify/`; it is never a working branch (those are `devspace/<workspace_id>`), so the force-push can never rewrite an agent's pushed work or the pull request opened from it. `open_workspace` and the workspace's `git push` refuse branch names under it.
    - If `.github/workflows/devspace-verify.yml` exists on the repo's default branch:
-     - Dispatch via `workflow_dispatch` directly on `ref: "devspace/<workspace_id>"` (so GitHub sets `head_branch = shadowRef` and `head_sha = commitSha`, fixing run-matching misses without needing an `on: push` trigger that double-fires CI).
+     - Dispatch via `workflow_dispatch` directly on `ref: "devspace-verify/<workspace_id>"` (so GitHub sets `head_branch = shadowRef` and `head_sha = commitSha`, with no `on: push` trigger to double-fire CI), passing `return_run_details: true` so the response names the created run and matching is exact.
      - Pass inputs `{ target }` and, when `--cmd "<command>"` is requested and the workflow declares a `command` input, `{ command }`.
    - If `devspace-verify.yml` does not exist yet:
      - Rely on existing `on: push` workflows matching `commitSha`, or return `status: no_ci` pointing to `devspace-setup`.
@@ -139,12 +139,12 @@ On-demand, one-shot verification on the user's or team's existing GitHub Actions
    - On failure, distill failed job logs to ~30 lines (2 MiB download cap).
    - When `--cmd` was passed and the run **passes**, also return the last ~30 lines of the verify step's output so the agent can inspect test summaries or reproduction stdout.
 3. **Locked-down workflow policy (authored by `devspace-setup`):**
-   - `on: workflow_dispatch` only (no duplicate `push` trigger on `devspace/*`), with inputs `target` (default `"all"`) and optional `command` (default `""`).
+   - `on: workflow_dispatch` only (no duplicate `push` trigger on `devspace-verify/*`), with inputs `target` (default `"all"`) and optional `command` (default `""`).
    - `permissions: contents: read` and zero secrets attached to the verify job.
    - `timeout-minutes: 5` and `concurrency: { group: devspace-${{ github.ref }}, cancel-in-progress: true }`.
    - `CI: true`, command passed via `env: DEVSPACE_CMD: ${{ inputs.command }}`, executed as `bash -lc "$DEVSPACE_CMD" < /dev/null`.
 4. **Shadow-branch cleanup:**
-   - Delete `refs/heads/devspace/<workspace_id>` when a workspace is explicitly destroyed (`DELETE /api/workspaces/:id`) or expires in `alarm()` (best-effort; never blocks DO storage wipe).
+   - Delete `refs/heads/devspace-verify/<workspace_id>` unconditionally when a workspace is explicitly destroyed (`DELETE /api/workspaces/:id`) or expires in `alarm()` (best-effort; never blocks DO storage wipe). The working branch `devspace/<workspace_id>` and any pull request from it are left alone.
 
 ### Mode 2: Pooled GitHub Codespaces (`mode: "codespace"`, opt-in per repo)
 

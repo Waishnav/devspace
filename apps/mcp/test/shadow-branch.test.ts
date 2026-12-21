@@ -1,19 +1,28 @@
-import { env, exports } from "cloudflare:workers";
-import { applyD1Migrations } from "cloudflare:test";
-import { createDb, member, organization, user, verifyRun, workspace } from "@devspace/db";
+import { env } from "cloudflare:workers";
+import { applyD1Migrations, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { DEVSPACE_VERIFY_WORKFLOW_TEMPLATE, verifyShadowRefFor, type AuthenticatedPrincipal } from "@devspace/core";
+import { createDb, member, organization, user, workspace } from "@devspace/db";
 import fc from "fast-check";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { cleanupShadowBranch } from "../src/shadow-branch.ts";
+import worker from "../src/index.ts";
+import { tryExecuteWorkerCommand } from "../src/worker-commands.ts";
 import { buildWorkspaceDoName } from "../src/workspace-rpc.ts";
 
 const ORG = "org_local_dev";
 const USER = "user_local_dev";
 const REPO = "acme/app";
-const AUTH = { authorization: "Bearer dev-test-token-123" };
-const VERIFY_SHA = "a".repeat(40);
-const OTHER_SHA = "b".repeat(40);
+const BASE_SHA = "1".repeat(40);
+const RUN_ID = 4242;
 const db = createDb(env.DB);
 let seq = 0;
+
+const principal: AuthenticatedPrincipal = {
+  userId: USER,
+  organizationId: ORG,
+  role: "owner",
+  githubLogin: "local-dev",
+  githubToken: "ghu_test",
+};
 
 beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
@@ -24,7 +33,8 @@ beforeAll(async () => {
   await db.insert(member).values({ id: "mem_dev", organizationId: ORG, userId: USER, role: "owner", createdAt: now }).onConflictDoNothing();
 });
 
-async function seedWorkspace(withVerifyRun: boolean): Promise<string> {
+/** Opens a workspace with the verify workflow, as `open_workspace` would leave it. */
+async function openWorkspace() {
   seq += 1;
   const workspaceId = `ws_shadow_${seq}`;
   const now = new Date();
@@ -35,44 +45,48 @@ async function seedWorkspace(withVerifyRun: boolean): Promise<string> {
     userId: USER,
     repoFullName: REPO,
     baseRef: "main",
-    baseSha: "1".repeat(40),
+    baseSha: BASE_SHA,
     branchName: `devspace/${workspaceId}`,
     createdAt: now,
     updatedAt: now,
   });
 
-  if (withVerifyRun) {
-    await db.insert(verifyRun).values({
-      id: `vr_${workspaceId}`,
-      workspaceId,
-      organizationId: ORG,
-      repoFullName: REPO,
-      shadowRef: `devspace/${workspaceId}`,
-      commitSha: VERIFY_SHA,
-      createdAt: now,
-      updatedAt: now,
-    });
-  }
+  const stub = env.WORKSPACE_DO.getByName(buildWorkspaceDoName(ORG, workspaceId));
 
-  return workspaceId;
+  const hydrated = await stub.hydrateFromSnapshot({
+    operationId: `op_${workspaceId}`,
+    workspaceId,
+    organizationId: ORG,
+    userId: USER,
+    repo: REPO,
+    baseRef: "main",
+    baseSha: BASE_SHA,
+    skippedFilesCount: 0,
+    files: [
+      { path: "README.md", content: "# app\n" },
+      { path: ".github/workflows/devspace-verify.yml", content: DEVSPACE_VERIFY_WORKFLOW_TEMPLATE },
+    ],
+  });
+
+  expect(hydrated.ok).toBe(true);
+
+  return { workspaceId, stub };
 }
-
-type BranchState = "absent" | "verify_head" | "other_head";
 
 type Failure = "none" | "server_error" | "network";
 
-/** A fake GitHub holding one branch; returns whether the branch still exists afterwards. */
-function installFakeBranch(branch: BranchState, getRefFailure: Failure, deleteFailure: Failure | "already_gone") {
-  const state = { exists: branch !== "absent", deleted: false };
+/**
+ * A fake GitHub repository: a ref store plus the Git Data, dispatch and run endpoints verify uses.
+ * `deleteFailure` makes every ref deletion fail that way.
+ */
+function installFakeGitHub(deleteFailure: Failure = "none") {
+  const refs = new Map<string, string>();
+  let nextSha = 0;
   const realFetch = globalThis.fetch;
+  const newSha = () => (nextSha++).toString(16).padStart(40, "f");
 
-  const fail = (failure: Failure) => {
-    if (failure === "network") {
-      throw new TypeError("Network connection lost.");
-    }
-
-    return new Response(JSON.stringify({ message: "Server Error" }), { status: 502 });
-  };
+  const json = (body: string, status = 200) =>
+    new Response(body, { status, headers: { "content-type": "application/json" } });
 
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = input instanceof Request ? input : new Request(String(input), init);
@@ -82,127 +96,168 @@ function installFakeBranch(branch: BranchState, getRefFailure: Failure, deleteFa
       return realFetch(input, init);
     }
 
-    if (!url.pathname.startsWith(`/repos/${REPO}/git/ref`)) {
-      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    const path = decodeURIComponent(url.pathname.replace(`/repos/${REPO}`, ""));
+    const refPath = /^\/git\/refs\/heads\/(.+)$/.exec(path)?.[1];
+
+    if (request.method === "GET" && path.startsWith("/git/commits/")) {
+      return json(JSON.stringify({ sha: path.slice(13), tree: { sha: "tree0" } }));
     }
 
-    if (request.method === "GET") {
-      if (getRefFailure !== "none") {
-        return fail(getRefFailure);
-      }
-
-      if (!state.exists) {
-        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
-      }
-
-      const sha = branch === "verify_head" ? VERIFY_SHA : OTHER_SHA;
-
-      return new Response(JSON.stringify({ ref: "refs/heads/x", object: { sha, type: "commit" } }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+    if (request.method === "POST" && (path === "/git/blobs" || path === "/git/trees" || path === "/git/commits")) {
+      return json(JSON.stringify({ sha: newSha() }), 201);
     }
 
-    if (request.method === "DELETE") {
-      if (deleteFailure === "already_gone") {
-        state.exists = false;
-
-        return new Response(JSON.stringify({ message: "Reference does not exist" }), { status: 422 });
+    if (request.method === "PATCH" && refPath) {
+      if (!refs.has(refPath)) {
+        return json(JSON.stringify({ message: "Reference does not exist" }), 422);
       }
 
-      if (deleteFailure !== "none") {
-        return fail(deleteFailure);
-      }
+      // SAFETY: the client sends { sha, force } as JSON.
+      refs.set(refPath, (JSON.parse(await request.text()) as { readonly sha: string }).sha);
 
-      state.exists = false;
-      state.deleted = true;
-
-      return new Response(null, { status: 204 });
+      return json(JSON.stringify({}));
     }
 
-    return new Response(null, { status: 405 });
+    if (request.method === "POST" && path === "/git/refs") {
+      // SAFETY: the client sends { ref, sha } as JSON.
+      const body = JSON.parse(await request.text()) as { readonly ref: string; readonly sha: string };
+      refs.set(body.ref.replace(/^refs\/heads\//, ""), body.sha);
+
+      return json(JSON.stringify({}), 201);
+    }
+
+    if (request.method === "DELETE" && refPath) {
+      if (deleteFailure === "network") {
+        throw new TypeError("Network connection lost.");
+      }
+
+      if (deleteFailure === "server_error") {
+        return json(JSON.stringify({ message: "Server Error" }), 502);
+      }
+
+      return refs.delete(refPath) ? new Response(null, { status: 204 }) : json(JSON.stringify({ message: "Reference does not exist" }), 422);
+    }
+
+    if (request.method === "POST" && path === "/actions/workflows/devspace-verify.yml/dispatches") {
+      return json(JSON.stringify({ workflow_run_id: RUN_ID }));
+    }
+
+    if (path === `/actions/runs/${RUN_ID}`) {
+      return json(
+        JSON.stringify({ id: RUN_ID, status: "queued", conclusion: null, head_branch: "x", head_sha: "x", html_url: "https://x" }),
+      );
+    }
+
+    return json(JSON.stringify({ message: "Not Found" }), 404);
   });
 
-  return { state, restore: () => spy.mockRestore() };
+  return {
+    refs,
+    /** An agent's `git push` of new work to a branch. */
+    agentPush: (branch: string) => {
+      const sha = newSha();
+      refs.set(branch, sha);
+
+      return sha;
+    },
+    restore: () => spy.mockRestore(),
+  };
+}
+
+async function deleteThroughApi(workspaceId: string): Promise<Response> {
+  const ctx = createExecutionContext();
+
+  const response = await worker.fetch(
+    new Request(`http://mcp.test/api/workspaces/${workspaceId}`, {
+      method: "DELETE",
+      headers: { authorization: "Bearer dev-test-token-123" },
+    }),
+    env,
+    ctx,
+  );
+
+  // Shadow-branch cleanup runs in waitUntil, after the response.
+  await waitOnExecutionContext(ctx);
+
+  return response;
 }
 
 let restore: (() => void) | undefined;
 
 afterEach(() => restore?.());
 
-const branchState = fc.constantFrom<BranchState>("absent", "verify_head", "other_head");
-const failure = fc.constantFrom<Failure>("none", "server_error", "network");
-const deleteOutcome = fc.constantFrom<Failure | "already_gone">("none", "server_error", "network", "already_gone");
+type Op = { readonly kind: "agent_push" } | { readonly kind: "edit"; readonly content: string } | { readonly kind: "verify" };
 
-describe("shadow-branch cleanup", () => {
-  it("deletes the branch only when its head is a verify commit, and never throws", async () => {
+const op = fc.oneof(
+  fc.constant<Op>({ kind: "agent_push" }),
+  fc.record({ kind: fc.constant("edit" as const), content: fc.string({ maxLength: 20 }) }),
+  fc.constant<Op>({ kind: "verify" }),
+);
+
+describe("verify's shadow branch and the workspace's working branch", () => {
+  it("for any pushes, verifies and a delete, the working branch holds only the agent's pushes and no shadow branch remains", async () => {
     await fc.assert(
-      fc.asyncProperty(
-        branchState,
-        fc.boolean(),
-        failure,
-        deleteOutcome,
-        async (branch, verified, getRefFailure, deleteFailure) => {
-          restore?.();
-          const fake = installFakeBranch(branch, getRefFailure, deleteFailure);
-          restore = fake.restore;
-          const workspaceId = await seedWorkspace(verified);
+      fc.asyncProperty(fc.array(op, { maxLength: 6 }), async (ops) => {
+        restore?.();
+        const github = installFakeGitHub();
+        restore = github.restore;
+        const { workspaceId, stub } = await openWorkspace();
+        const working = `devspace/${workspaceId}`;
+        const shadow = verifyShadowRefFor(workspaceId);
+        let agentHead: string | undefined;
 
-          await cleanupShadowBranch(env, {
-            organizationId: ORG,
-            workspaceId,
-            repo: REPO,
-            userId: USER,
-            githubToken: "ghu_test",
-            origin: "request",
-          });
+        for (const step of ops) {
+          if (step.kind === "agent_push") {
+            agentHead = github.agentPush(working);
+          } else if (step.kind === "edit") {
+            expect((await stub.writeFile({ organizationId: ORG, path: "notes.md", content: step.content })).ok).toBe(true);
+          } else {
+            const output = await tryExecuteWorkerCommand({
+              // Many verifies across runs; the daily quota is not what this law is about.
+              env: { ...env, MAX_VERIFY_RUNS_PER_ORG_PER_DAY: "1000000" },
+              principal,
+              workspaceId,
+              stub,
+              command: "devspace verify --wait 0",
+              operationId: `op_${workspaceId}`,
+            });
 
-          const shouldDelete = verified && branch === "verify_head" && getRefFailure === "none" && deleteFailure === "none";
-
-          expect(fake.state.deleted).toBe(shouldDelete);
-
-          // Someone's work on a branch of the same name is never touched.
-          if (branch === "other_head" || !verified) {
-            expect(fake.state.exists).toBe(branch !== "absent");
+            expect(output?.stdout).toContain(`ref=${shadow}`);
+            expect(github.refs.has(shadow)).toBe(true);
           }
-        },
-      ),
-      { numRuns: 60 },
+
+          expect(github.refs.get(working)).toBe(agentHead);
+        }
+
+        const response = await deleteThroughApi(workspaceId);
+
+        expect(response.status).toBe(200);
+        expect(github.refs.has(shadow)).toBe(false);
+        expect(github.refs.get(working)).toBe(agentHead);
+      }),
+      { numRuns: 25 },
     );
   });
 
-  it("deleting a workspace through the API succeeds whatever GitHub does with the branch", async () => {
+  it("deleting a workspace through the API succeeds whatever GitHub does with the shadow branch", async () => {
     await fc.assert(
-      fc.asyncProperty(branchState, failure, deleteOutcome, async (branch, getRefFailure, deleteFailure) => {
+      fc.asyncProperty(fc.constantFrom<Failure>("none", "server_error", "network"), fc.boolean(), async (deleteFailure, verified) => {
         restore?.();
-        restore = installFakeBranch(branch, getRefFailure, deleteFailure).restore;
-        const workspaceId = await seedWorkspace(true);
-        const stub = env.WORKSPACE_DO.getByName(buildWorkspaceDoName(ORG, workspaceId));
+        const github = installFakeGitHub(deleteFailure);
+        restore = github.restore;
+        const { workspaceId, stub } = await openWorkspace();
 
-        const hydrated = await stub.hydrateFromSnapshot({
-          operationId: `op_${workspaceId}`,
-          workspaceId,
-          organizationId: ORG,
-          userId: USER,
-          repo: REPO,
-          baseRef: "main",
-          baseSha: "1".repeat(40),
-          skippedFilesCount: 0,
-          files: [{ path: "README.md", content: "# app\n" }],
-        });
+        if (verified) {
+          github.refs.set(verifyShadowRefFor(workspaceId), "a".repeat(40));
+        }
 
-        expect(hydrated.ok).toBe(true);
-
-        const response = await exports.default.fetch(`http://mcp.test/api/workspaces/${workspaceId}`, {
-          method: "DELETE",
-          headers: AUTH,
-        });
+        const response = await deleteThroughApi(workspaceId);
 
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ deleted: true });
         expect((await stub.getMetadata(ORG)).ok).toBe(false);
       }),
-      { numRuns: 15 },
+      { numRuns: 12 },
     );
   });
 });

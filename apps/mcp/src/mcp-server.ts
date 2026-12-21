@@ -1,6 +1,7 @@
 import {
   DEVSPACE_SETUP_SKILL_NAME,
   MAX_WORKSPACES_PER_ORG,
+  VERIFY_SHADOW_REF_PREFIX,
   VIRTUAL_SETUP_SKILL_PATH,
   parseRepoFullName,
   type AuthenticatedPrincipal,
@@ -247,6 +248,15 @@ export function createDevSpaceMcpServer(
           return {
             isError: true,
             content: [{ type: "text", text: "No GitHub token linked to this session. Sign in with GitHub first." }],
+          };
+        }
+
+        if (branch?.trim().startsWith(VERIFY_SHADOW_REF_PREFIX)) {
+          return {
+            isError: true,
+            content: [
+              { type: "text", text: `Branch names under ${VERIFY_SHADOW_REF_PREFIX} are reserved for devspace verify. Choose another branch.` },
+            ],
           };
         }
 

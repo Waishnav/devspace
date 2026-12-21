@@ -6,6 +6,17 @@ export const VIRTUAL_SETUP_SKILL_PATH = ".devspace/skills/devspace-setup.md";
 
 export const DEVSPACE_SETUP_SKILL_NAME = "devspace-setup";
 
+/**
+ * Branch namespace only `devspace verify` writes to. It is never a workspace's working branch
+ * (`devspace/<workspace_id>`), so verify's force-push and cleanup can never touch an agent's work.
+ */
+export const VERIFY_SHADOW_REF_PREFIX = "devspace-verify/";
+
+/** The branch `devspace verify` force-pushes a workspace's changes to and dispatches CI on. */
+export function verifyShadowRefFor(workspaceId: string): string {
+  return `${VERIFY_SHADOW_REF_PREFIX}${workspaceId}`;
+}
+
 /** Name of the `--cmd` step. On resume, a successful step of this name means a command ran. */
 export const DEVSPACE_COMMAND_STEP_NAME = "DevSpace command";
 

@@ -69,12 +69,8 @@ export interface GitHubGateway {
     waitSeconds: number,
     options?: PollOptions,
   ) => Effect.Effect<VerifyRunResult, GitHubApiError>;
-  /** Deletes a `devspace/*` shadow branch whose head is one of `verifyCommits`; see verify.ts. */
-  readonly deleteShadowRef: (
-    repoFullName: string,
-    shadowRef: string,
-    verifyCommits: ReadonlySet<string>,
-  ) => Effect.Effect<ShadowRefCleanup, GitHubApiError>;
+  /** Deletes a `devspace-verify/*` shadow branch; succeeds when it is already gone. */
+  readonly deleteShadowRef: (repoFullName: string, shadowRef: string) => Effect.Effect<ShadowRefCleanup, GitHubApiError>;
   readonly executeGh: (request: GhRpcRequest) => Effect.Effect<GhRpcResult, GitHubApiError>;
   readonly gitLogRemote: (
     repoFullName: string,

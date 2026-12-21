@@ -1,14 +1,10 @@
-import { account, createDb, verifyRun } from "@devspace/db";
+import { verifyShadowRefFor } from "@devspace/core";
+import { account, createDb } from "@devspace/db";
 import { createGitHubGateway } from "@devspace/github";
 import { and, eq } from "drizzle-orm";
 import { Effect } from "effect";
 import type { WorkerEnv } from "./env.ts";
 import { logCostEvent, type TelemetryOrigin } from "./telemetry.ts";
-
-/** The branch `devspace verify` force-pushes a workspace's changes to. */
-export function shadowRefFor(workspaceId: string): string {
-  return `devspace/${workspaceId}`;
-}
 
 const CLEANUP_TIMEOUT_MS = 10_000;
 
@@ -23,7 +19,9 @@ export interface ShadowBranchCleanupInput {
 }
 
 /**
- * Best-effort deletion of a workspace's shadow branch when the workspace is deleted or expires.
+ * Best-effort deletion of a workspace's verify shadow branch (`devspace-verify/<workspace_id>`)
+ * when the workspace is deleted or expires. The working branch `devspace/<workspace_id>` is never
+ * touched.
  * Never throws and gives up after a bounded wait: the workspace delete has already happened.
  */
 export async function cleanupShadowBranch(env: Pick<WorkerEnv, "DB">, input: ShadowBranchCleanupInput): Promise<void> {
@@ -39,18 +37,6 @@ export async function cleanupShadowBranch(env: Pick<WorkerEnv, "DB">, input: Sha
 
   const work = async (): Promise<void> => {
     const db = createDb(env.DB);
-
-    const runs = await db
-      .select({ commitSha: verifyRun.commitSha })
-      .from(verifyRun)
-      .where(and(eq(verifyRun.workspaceId, input.workspaceId), eq(verifyRun.organizationId, input.organizationId)));
-
-    // Verify never pushed for this workspace, so any branch of that name is someone's work.
-    if (runs.length === 0) {
-      log("no_verify_runs");
-
-      return;
-    }
 
     const token =
       input.githubToken ??
@@ -70,11 +56,7 @@ export async function cleanupShadowBranch(env: Pick<WorkerEnv, "DB">, input: Sha
     }
 
     const outcome = await Effect.runPromise(
-      createGitHubGateway(token).deleteShadowRef(
-        input.repo,
-        shadowRefFor(input.workspaceId),
-        new Set(runs.map((run) => run.commitSha)),
-      ),
+      createGitHubGateway(token).deleteShadowRef(input.repo, verifyShadowRefFor(input.workspaceId)),
     );
 
     log(outcome);

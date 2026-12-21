@@ -19,6 +19,7 @@ import {
   MAX_WORKSPACE_DB_BYTES,
   MAX_WORKSPACE_FILE_BYTES,
   DEVSPACE_VERIFY_WORKFLOW_PATH,
+  VERIFY_SHADOW_REF_PREFIX,
   VIRTUAL_SETUP_SKILL_PATH,
   applyEdits,
   computeDirtyWorkspaceDiff,
@@ -733,6 +734,15 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         try {
           const currentBranch =
             (await computer.git.currentBranch({ dir: WORKSPACE_DIR })) ?? meta.branchName;
+
+          // devspace verify force-pushes there; work pushed under it would be overwritten.
+          if (currentBranch.startsWith(VERIFY_SHADOW_REF_PREFIX)) {
+            return {
+              stdout: "",
+              stderr: `git push refused: branches under ${VERIFY_SHADOW_REF_PREFIX} are reserved for devspace verify. Switch to another branch.\n`,
+              exitCode: 1,
+            };
+          }
 
           const force = args.includes("--force") || args.includes("-f");
 

@@ -458,13 +458,9 @@ export function createGitHubGateway(token: string, options: { readonly clock?: V
       catch: (err) => toGitHubError("pollVerifyRun", err instanceof Error ? err : String(err)),
     });
 
-  const deleteShadowRef = (
-    repoFullName: string,
-    shadowRef: string,
-    verifyCommits: ReadonlySet<string>,
-  ): Effect.Effect<ShadowRefCleanup, GitHubApiError> =>
+  const deleteShadowRef = (repoFullName: string, shadowRef: string): Effect.Effect<ShadowRefCleanup, GitHubApiError> =>
     Effect.tryPromise({
-      try: () => verify.deleteShadowRef(repoFullName, shadowRef, verifyCommits),
+      try: () => verify.deleteShadowRef(repoFullName, shadowRef),
       catch: (err) => toGitHubError("deleteShadowRef", err instanceof Error ? err : String(err)),
     });
 

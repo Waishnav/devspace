@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  */
 
 const REPO = "acme/app";
-const SHADOW_REF = "devspace/ws_model";
+const SHADOW_REF = "devspace-verify/ws_model";
 const COMMIT = "c".repeat(40);
 const RUN_ID = 9001;
 
@@ -39,7 +39,7 @@ interface DecoyRun {
 
 /** Runs that are not ours: another workspace, a stale commit, the same commit on another ref. */
 const DECOYS: ReadonlyArray<DecoyRun> = [
-  { id: 7001, head_branch: "devspace/ws_other", head_sha: "d".repeat(40), conclusion: "success" },
+  { id: 7001, head_branch: "devspace-verify/ws_other", head_sha: "d".repeat(40), conclusion: "success" },
   { id: 7002, head_branch: SHADOW_REF, head_sha: "e".repeat(40), conclusion: "failure" },
   { id: 7003, head_branch: "main", head_sha: COMMIT, conclusion: "success" },
 ];
