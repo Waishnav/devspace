@@ -7,6 +7,9 @@ const migrations = await readD1Migrations(new URL("../../packages/db/migrations"
 // so each combination is its own project. Everything else runs in the default project.
 const CODESPACES_DISABLED = ["test/codespaces-disabled.test.ts"];
 
+// The agent-facing contract experiment switched on (DEVSPACE_AGENT_CONTRACT=true).
+const AGENT_CONTRACT_ON = ["test/agent-contract-on.test.ts"];
+
 const CODESPACES_ON = [
   "test/repo-runner-do.test.ts",
   "test/runner-auth.test.ts",
@@ -16,7 +19,7 @@ const CODESPACES_ON = [
   "test/codespace-access.test.ts",
 ];
 
-function project(name: string, files: { include: string[]; exclude?: string[] }, flags: { autonomousJobs: boolean; codespaces: boolean }) {
+function project(name: string, files: { include: string[]; exclude?: string[] }, flags: { autonomousJobs: boolean; codespaces: boolean; agentContract?: boolean }) {
   return {
     plugins: [
       cloudflareTest({
@@ -34,6 +37,7 @@ function project(name: string, files: { include: string[]; exclude?: string[] },
             AUTONOMOUS_JOBS_ENABLED: String(flags.autonomousJobs),
             CODESPACES_ENABLED: String(flags.codespaces),
             DEVSPACE_KILL_SWITCH: "false",
+            DEVSPACE_AGENT_CONTRACT: String(flags.agentContract ?? false),
             TEST_MIGRATIONS: migrations,
           },
         },
@@ -54,10 +58,11 @@ export default defineConfig({
   test: {
     projects: [
       // Preview-like defaults: no autonomous work.
-      project("default", { include: ["test/**/*.test.ts"], exclude: [...CODESPACES_DISABLED, ...CODESPACES_ON] }, { autonomousJobs: false, codespaces: true }),
+      project("default", { include: ["test/**/*.test.ts"], exclude: [...CODESPACES_DISABLED, ...CODESPACES_ON, ...AGENT_CONTRACT_ON] }, { autonomousJobs: false, codespaces: true }),
       project("codespaces-disabled", { include: CODESPACES_DISABLED }, { autonomousJobs: true, codespaces: false }),
       // Production-like: alarms and Codespaces on.
       project("codespaces", { include: CODESPACES_ON }, { autonomousJobs: true, codespaces: true }),
+      project("agent-contract", { include: AGENT_CONTRACT_ON }, { autonomousJobs: false, codespaces: true, agentContract: true }),
     ],
   },
 });

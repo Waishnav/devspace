@@ -32,6 +32,10 @@
  *   names a runner (`ci` mode) had no machine, so it adds active time and no
  *   machine-on time. Overall: the sum of machine-on active time over the sum of
  *   active time; null when there is no active time.
+ * - Arm: the agent-facing contract arm (`contract` or `baseline`) named on a
+ *   workspace's tool calls; calls logged before the field existed count as
+ *   `baseline`. `byArm` repeats the headline medians and machine-on share for
+ *   the workspaces of each arm, so the experiment's two arms can be compared.
  *
  * Erasable TypeScript only: the CLI (`pnpm telemetry:report`) runs it with Node.
  */
@@ -40,6 +44,10 @@
 import { z } from "zod";
 
 export const IDLE_GAP_MS = 5 * 60 * 1000;
+
+const ARMS = ["baseline", "contract"] as const;
+
+export type Arm = (typeof ARMS)[number];
 
 const CLASSES = ["edge", "machine_needed", "unsupported", "verify"] as const;
 
@@ -57,6 +65,7 @@ export type ReportEvent =
       /** The reply only said the machine was coming up; nothing ran. */
       readonly waiting: boolean;
       readonly elapsedMs: number;
+      readonly arm: Arm;
     }
   | { readonly event: "verify.started"; readonly at: number; readonly workspaceId: string }
   | { readonly event: "verify.finished"; readonly at: number; readonly workspaceId: string; readonly status: string }
@@ -91,6 +100,7 @@ const RoutingLine = z.union([
     runner: Label,
     waitingForMachine: z.boolean().optional(),
     elapsedMs: z.number().optional(),
+    arm: z.enum(ARMS).default("baseline"),
   }),
   z.object({
     timestamp: Timestamp,
@@ -139,6 +149,7 @@ export function parseReportEvent(line: string): ReportEvent | undefined {
         runner: record.runner,
         waiting: record.waitingForMachine === true,
         elapsedMs: record.elapsedMs ?? 0,
+        arm: record.arm,
       };
     case "verify.started":
     case "workspace.pull_request":
@@ -163,6 +174,7 @@ export function parseReportEvents(text: string): ReportEvent[] {
 
 export interface WorkspaceRouting {
   readonly workspaceId: string;
+  readonly arm: Arm;
   readonly calls: number;
   readonly byClass: Readonly<Record<CallClass, number>>;
   /** null when the workspace never needed a machine. */
@@ -179,6 +191,16 @@ export interface WorkspaceRouting {
   /** Active time while its Codespace was on. */
   readonly machineOnActiveMs: number;
   /** null when the workspace had no active time. */
+  readonly machineOnShare: number | null;
+}
+
+export interface ArmSummary {
+  readonly workspaces: number;
+  readonly workspacesNeedingMachine: number;
+  readonly medianCallsBeforeFirstMachine: number | null;
+  readonly medianActiveShareBeforeFirstMachine: number | null;
+  readonly verifyRuns: number;
+  /** null when no workspace of the arm had active time. */
   readonly machineOnShare: number | null;
 }
 
@@ -200,6 +222,7 @@ export interface RoutingReport {
     readonly machineOnShare: number | null;
     readonly machineOnMs: number;
     readonly machineWaitMs: number;
+    readonly byArm: Readonly<Record<Arm, ArmSummary>>;
   };
 }
 
@@ -342,6 +365,7 @@ export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): Routin
 
     return {
       workspaceId,
+      arm: every.find((call) => call.arm === "contract") ? "contract" : "baseline",
       calls: own.length,
       byClass,
       callsBeforeFirstMachine: firstMachine === -1 ? null : firstMachine,
@@ -368,6 +392,21 @@ export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): Routin
   }
 
   const needing = workspaces.filter((workspace) => workspace.callsBeforeFirstMachine !== null);
+
+  const armSummary = (arm: Arm): ArmSummary => {
+    const own = workspaces.filter((workspace) => workspace.arm === arm);
+    const ownNeeding = own.filter((workspace) => workspace.callsBeforeFirstMachine !== null);
+    const active = own.reduce((sum, workspace) => sum + workspace.activeMs, 0);
+
+    return {
+      workspaces: own.length,
+      workspacesNeedingMachine: ownNeeding.length,
+      medianCallsBeforeFirstMachine: median(ownNeeding.flatMap((workspace) => workspace.callsBeforeFirstMachine ?? [])),
+      medianActiveShareBeforeFirstMachine: median(ownNeeding.flatMap((workspace) => workspace.activeShareBeforeFirstMachine ?? [])),
+      verifyRuns: own.reduce((sum, workspace) => sum + workspace.verifyRuns, 0),
+      machineOnShare: active === 0 ? null : own.reduce((sum, workspace) => sum + workspace.machineOnActiveMs, 0) / active,
+    };
+  };
 
   return {
     workspaces,
@@ -397,6 +436,7 @@ export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): Routin
       machineOnShare: totalActiveMs === 0 ? null : totalMachineOnMs / totalActiveMs,
       machineOnMs: totalMachineOnMs,
       machineWaitMs: workspaces.reduce((sum, workspace) => sum + workspace.machineWaitMs, 0),
+      byArm: { baseline: armSummary("baseline"), contract: armSummary("contract") },
     },
   };
 }
@@ -418,7 +458,7 @@ export function formatRoutingReport(report: RoutingReport): string {
 
   for (const workspace of report.workspaces) {
     lines.push(
-      `workspace ${workspace.workspaceId}`,
+      `workspace ${workspace.workspaceId} (${workspace.arm})`,
       `  calls: ${workspace.calls} (${classLine(workspace.byClass)})`,
       `  calls before first machine_needed: ${workspace.callsBeforeFirstMachine ?? "never needed a machine"}`,
       `  active time: ${seconds(workspace.activeMs)}, share before first machine_needed: ${percent(workspace.activeShareBeforeFirstMachine)}`,
@@ -447,6 +487,18 @@ export function formatRoutingReport(report: RoutingReport): string {
     `  machine-on share of active time: ${percent(overall.machineOnShare)} (${seconds(overall.machineOnMs)} of active time with a Codespace on)`,
     `  waiting for the machine: ${seconds(overall.machineWaitMs)} (replies where nothing ran yet; not counted as calls)`,
   );
+
+  for (const arm of ARMS) {
+    const summary = overall.byArm[arm];
+
+    if (summary.workspaces > 0) {
+      lines.push(
+        `arm ${arm}: ${summary.workspaces} workspace(s), ${summary.workspacesNeedingMachine} needed a machine`,
+        `  median calls before first machine_needed: ${summary.medianCallsBeforeFirstMachine ?? "n/a"}, median share of active time before it: ${percent(summary.medianActiveShareBeforeFirstMachine)}`,
+        `  verify runs: ${summary.verifyRuns}, machine-on share of active time: ${percent(summary.machineOnShare)}`,
+      );
+    }
+  }
 
   return `${lines.join("\n")}\n`;
 }

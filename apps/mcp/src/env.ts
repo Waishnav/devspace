@@ -26,6 +26,8 @@ export interface WorkerEnv {
   readonly DEVSPACE_VERIFY_ENABLED?: string;
   /** Kill switch for Codespace mode: anything but "true" refuses to create, start or connect a Codespace. */
   readonly CODESPACES_ENABLED?: string;
+  /** The agent-facing contract experiment (src/agent-contract.ts): "true" tells the agent what its workspace can do. Default off. */
+  readonly DEVSPACE_AGENT_CONTRACT?: string;
   readonly WORKSPACE_IDLE_TTL_MS?: string;
   readonly MAX_WORKSPACES_PER_ORG?: string;
   readonly MAX_VERIFY_RUNS_PER_ORG_PER_DAY?: string;

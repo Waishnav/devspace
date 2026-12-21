@@ -1,0 +1,707 @@
+[
+  {
+    "request": "initialize",
+    "status": 200,
+    "body": "{\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"devspace\",\"version\":\"2.0.0\"}},\"jsonrpc\":\"2.0\",\"id\":1}"
+  },
+  {
+    "request": "tools/list",
+    "status": 200,
+    "body": "{\"result\":{\"tools\":[{\"name\":\"list_repos\",\"title\":\"List GitHub Repositories\",\"description\":\"List GitHub repositories accessible to the authenticated user so you can choose a repo for open_workspace.\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"limit\":{\"description\":\"Maximum repositories to return (default 25).\",\"type\":\"integer\",\"minimum\":1,\"maximum\":50}}},\"execution\":{\"taskSupport\":\"forbidden\"}},{\"name\":\"open_workspace\",\"title\":\"Open Edge VFS Workspace\",\"description\":\"Hydrate a GitHub repository into a fast Cloudflare Edge Virtual Filesystem (or resume an existing workspace_id). Always reuse the returned workspace_id for read, edit, write, bash, and show_changes.\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"minLength\":1,\"description\":\"GitHub repository in 'owner/repo' format.\"},\"ref\":{\"description\":\"Branch, tag, or commit SHA to hydrate (defaults to repo default branch).\",\"type\":\"string\"},\"branch\":{\"description\":\"Optional new working branch name to create from ref (defaults to devspace/<workspace_id>).\",\"type\":\"string\"},\"workspace_id\":{\"description\":\"Existing workspace_id to resume.\",\"type\":\"string\"},\"task\":{\"description\":\"Short description of the task you are working on.\",\"type\":\"string\"}},\"required\":[\"repo\"]},\"execution\":{\"taskSupport\":\"forbidden\"}},{\"name\":\"read\",\"title\":\"Read File\",\"description\":\"Read a file from the Edge VFS workspace with line numbers.\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\",\"minLength\":1},\"path\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Relative file path inside the workspace.\"},\"offset\":{\"description\":\"1-indexed start line.\",\"type\":\"integer\",\"exclusiveMinimum\":0,\"maximum\":9007199254740991},\"limit\":{\"description\":\"Max lines to return (default 500).\",\"type\":\"integer\",\"exclusiveMinimum\":0,\"maximum\":9007199254740991}},\"required\":[\"workspace_id\",\"path\"]},\"execution\":{\"taskSupport\":\"forbidden\"}},{\"name\":\"write\",\"title\":\"Write File\",\"description\":\"Create or overwrite a file in the Edge VFS workspace.\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\",\"minLength\":1},\"path\":{\"type\":\"string\",\"minLength\":1},\"content\":{\"type\":\"string\"}},\"required\":[\"workspace_id\",\"path\",\"content\"]},\"execution\":{\"taskSupport\":\"forbidden\"}},{\"name\":\"edit\",\"title\":\"Edit File\",\"description\":\"Replace one or more exact, unique, non-overlapping text blocks in a workspace file.\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\",\"minLength\":1},\"path\":{\"type\":\"string\",\"minLength\":1},\"edits\":{\"minItems\":1,\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\",\"minLength\":1},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"]}}},\"required\":[\"workspace_id\",\"path\",\"edits\"]},\"execution\":{\"taskSupport\":\"forbidden\"}},{\"name\":\"bash\",\"title\":\"Run VFS Shell Command\",\"description\":\"Run shell commands in the Edge VFS isolate (supports rg, nl, grep, sed, head, tail, cat, ls, git, gh, and `devspace verify [target]`, `devspace verify --cmd \\\"<command>\\\"` to run one command in GitHub Actions, `devspace verify --resume <run_id>`). Heavy local runtimes (pnpm, tsc, vitest, cargo, pytest) redirect to `devspace verify`.\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\",\"minLength\":1},\"command\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"workspace_id\",\"command\"]},\"execution\":{\"taskSupport\":\"forbidden\"}},{\"name\":\"show_changes\",\"title\":\"Show Workspace Changes\",\"description\":\"Inspect the combined unified diff of all changes made in this workspace against its base commit.\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"workspace_id\"]},\"execution\":{\"taskSupport\":\"forbidden\"}}]},\"jsonrpc\":\"2.0\",\"id\":2}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_0\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":3}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_0\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":4}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_0\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":5}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_1\",\"command\":\"npm test\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[devspace] \\\"npm\\\" cannot run in the Edge VFS (no local node_modules or native runtime).\\nAttempted: npm test\\nVerify in CI instead: devspace verify [target], or devspace verify --cmd \\\"<command>\\\" to run one command there.\\nFor multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":6}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_1\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":7}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_2\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":8}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_2\",\"command\":\"git status\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"? README.md\\n? src/app.ts\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":9}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_2\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":10}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_3\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_3 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_3\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":11}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_3\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":12}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_3\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_3 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_3\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":13}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_4\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":14}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_4\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":15}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_4\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":16}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_5\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":17}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_5\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":18}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_6\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":19}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_6\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":20}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_6\",\"command\":\"ls\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"README.md\\nsrc\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":21}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_6\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_6 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_6\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":22}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_7\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":23}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_7\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":24}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_7\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":25}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_7\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":26}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_7\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":27}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_7\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":28}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_8\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":29}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_8\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":30}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_8\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":31}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_8\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":32}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_8\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":33}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_8\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":34}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_9\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":35}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_9\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":36}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_9\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":37}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_9\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":38}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_9\",\"command\":\"pnpm vitest run\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[devspace] \\\"pnpm\\\" cannot run in the Edge VFS (no local node_modules or native runtime).\\nAttempted: pnpm vitest run\\nVerify in CI instead: devspace verify [target], or devspace verify --cmd \\\"<command>\\\" to run one command there.\\nFor multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":39}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_9\",\"command\":\"echo hi && tsc --noEmit\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\\n[devspace] \\\"tsc\\\" cannot run in the Edge VFS (no local node_modules or native runtime).\\nAttempted: tsc --noEmit\\nVerify in CI instead: devspace verify [target], or devspace verify --cmd \\\"<command>\\\" to run one command there.\\nFor multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":40}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_9\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"2 file(s) changed (+2 -2) on wyomlabs/contract-fixture\\nReview diff UI: http://localhost:7678/workspaces/ws_golden_9\\n\\n===================================================================\\n--- a/README.md\\t\\n+++ b/README.md\\t\\n@@ -1,1 +1,1 @@\\n-# fixture\\n+# fixture!!\\n\\n===================================================================\\n--- a/src/app.ts\\t\\n+++ b/src/app.ts\\t\\n@@ -1,1 +1,1 @@\\n-export const app = \\\"fixture\\\";\\n+export const v = \\\"src/app.ts\\\";\\n\"}]},\"jsonrpc\":\"2.0\",\"id\":41}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_9\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":42}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_10\",\"command\":\"echo hi && tsc --noEmit\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\\n[devspace] \\\"tsc\\\" cannot run in the Edge VFS (no local node_modules or native runtime).\\nAttempted: tsc --noEmit\\nVerify in CI instead: devspace verify [target], or devspace verify --cmd \\\"<command>\\\" to run one command there.\\nFor multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":43}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_10\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":44}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_10\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":45}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_11\",\"command\":\"cat src/app.ts | wc -l\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":46}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_11\",\"command\":\"rg app src\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"src/app.ts:1:export const app = \\\"fixture\\\";\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":47}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_11\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_11 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_11\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":48}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_12\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":49}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_12\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_12 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_12\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":50}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_12\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":51}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_12\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_12 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_12\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":52}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_12\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_12 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_12\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":53}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_12\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"2 file(s) changed (+2 -1) on wyomlabs/contract-fixture\\nReview diff UI: http://localhost:7678/workspaces/ws_golden_12\\n\\n===================================================================\\n--- a/README.md\\t\\n+++ b/README.md\\t\\n@@ -1,1 +1,1 @@\\n-# fixture\\n+# fixture!\\n\\n===================================================================\\n--- /dev/null\\t\\n+++ b/src/new.ts\\t\\n@@ -0,0 +1,1 @@\\n+export const v = \\\"src/new.ts\\\";\\n\"}]},\"jsonrpc\":\"2.0\",\"id\":54}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_13\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":55}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_13\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_13 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_13\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":56}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_13\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_13 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_13\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":57}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_13\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":58}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_13\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":59}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_14\",\"command\":\"devspace status\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"workspace: ws_golden_14\\nrepo: wyomlabs/contract-fixture\\nbase: main (11111111)\\nbranch: devspace/ws_golden_14\\ndirty_files: 0 (+0 -0)\\nfiles_held_by: edge\\nci_workflow: not configured (use devspace-setup skill)\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":60}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_14\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":61}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_14\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":62}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_14\",\"command\":\"rg app src\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"src/app.ts:1:export const app = \\\"fixture\\\";\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":63}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_14\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":64}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_14\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_14 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_14\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":65}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_14\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":66}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_15\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":67}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_15\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1 file(s) changed (+1 -1) on wyomlabs/contract-fixture\\nReview diff UI: http://localhost:7678/workspaces/ws_golden_15\\n\\n===================================================================\\n--- a/README.md\\t\\n+++ b/README.md\\t\\n@@ -1,1 +1,1 @@\\n-# fixture\\n+# fixture!\\n\"}]},\"jsonrpc\":\"2.0\",\"id\":68}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_15\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_15 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_15\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":69}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_15\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1 file(s) changed (+1 -1) on wyomlabs/contract-fixture\\nReview diff UI: http://localhost:7678/workspaces/ws_golden_15\\n\\n===================================================================\\n--- a/README.md\\t\\n+++ b/README.md\\t\\n@@ -1,1 +1,1 @@\\n-# fixture\\n+# fixture!\\n\"}]},\"jsonrpc\":\"2.0\",\"id\":70}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_16\",\"path\":\"missing.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"File not found in workspace: \\\"missing.ts\\\"\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":71}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_17\",\"path\":\"missing.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"File not found in workspace: \\\"missing.ts\\\"\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":72}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_17\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":73}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_17\",\"path\":\"missing.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"File not found in workspace: \\\"missing.ts\\\"\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":74}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_17\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":75}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_17\",\"command\":\"echo hi && tsc --noEmit\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\\n[devspace] \\\"tsc\\\" cannot run in the Edge VFS (no local node_modules or native runtime).\\nAttempted: tsc --noEmit\\nVerify in CI instead: devspace verify [target], or devspace verify --cmd \\\"<command>\\\" to run one command there.\\nFor multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":76}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_17\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":77}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_17\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture!\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":78}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_18\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":79}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_18\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1 file(s) changed (+1 -1) on wyomlabs/contract-fixture\\nReview diff UI: http://localhost:7678/workspaces/ws_golden_18\\n\\n===================================================================\\n--- a/README.md\\t\\n+++ b/README.md\\t\\n@@ -1,1 +1,1 @@\\n-# fixture\\n+# fixture!\\n\"}]},\"jsonrpc\":\"2.0\",\"id\":80}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_18\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture!\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":81}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_18\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":82}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_18\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1 file(s) changed (+1 -1) on wyomlabs/contract-fixture\\nReview diff UI: http://localhost:7678/workspaces/ws_golden_18\\n\\n===================================================================\\n--- a/README.md\\t\\n+++ b/README.md\\t\\n@@ -1,1 +1,1 @@\\n-# fixture\\n+# fixture!\\n\"}]},\"jsonrpc\":\"2.0\",\"id\":83}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_18\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":84}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_18\",\"path\":\"missing.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"File not found in workspace: \\\"missing.ts\\\"\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":85}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_19\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":86}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_19\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":87}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_19\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":88}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_19\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const v = \\\"src/app.ts\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":89}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_20\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":90}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_20\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":91}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_20\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_20 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_20\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":92}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_20\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":93}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_20\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_20 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_20\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":94}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_21\",\"command\":\"npm test\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[devspace] \\\"npm\\\" cannot run in the Edge VFS (no local node_modules or native runtime).\\nAttempted: npm test\\nVerify in CI instead: devspace verify [target], or devspace verify --cmd \\\"<command>\\\" to run one command there.\\nFor multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":95}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_22\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":96}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_22\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":97}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_22\",\"command\":\"cat src/app.ts | wc -l\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":98}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_22\",\"command\":\"ls\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"README.md\\nsrc\"}],\"isError\":false},\"jsonrpc\":\"2.0\",\"id\":99}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_22\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":100}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_22\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture!\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":101}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_22\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture!\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":102}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_22\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":103}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_23\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":104}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_23\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":105}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_23\",\"command\":\"npm test\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[devspace] \\\"npm\\\" cannot run in the Edge VFS (no local node_modules or native runtime).\\nAttempted: npm test\\nVerify in CI instead: devspace verify [target], or devspace verify --cmd \\\"<command>\\\" to run one command there.\\nFor multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":106}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_23\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_23 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_23\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":107}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_23\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const v = \\\"src/app.ts\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":108}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_23\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":109}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_23\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"2 file(s) changed (+2 -2) on wyomlabs/contract-fixture\\nReview diff UI: http://localhost:7678/workspaces/ws_golden_23\\n\\n===================================================================\\n--- a/README.md\\t\\n+++ b/README.md\\t\\n@@ -1,1 +1,1 @@\\n-# fixture\\n+# fixture!!\\n\\n===================================================================\\n--- a/src/app.ts\\t\\n+++ b/src/app.ts\\t\\n@@ -1,1 +1,1 @@\\n-export const app = \\\"fixture\\\";\\n+export const v = \\\"src/app.ts\\\";\\n\"}]},\"jsonrpc\":\"2.0\",\"id\":110}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_24\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_24 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_24\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":111}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_24\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":112}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_25\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":113}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_25\",\"path\":\"README.md\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | # fixture\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":114}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_25\",\"path\":\"missing.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"File not found in workspace: \\\"missing.ts\\\"\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":115}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_25\",\"path\":\"src/new.ts\",\"content\":\"export const v = \\\"src/new.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/new.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":116}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_25\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":117}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_25\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_25 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_25\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":118}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_25\",\"command\":\"devspace verify --resume nope\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"devspace verify --resume failed: Cause([Fail(GitHubApiError: Invalid GitHub Actions run ID \\\"nope\\\")])\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":119}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_25\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":120}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_26\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_26 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_26\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":121}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_26\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_26 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_26\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":122}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_26\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":123}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_26\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_26 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_26\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":124}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_26\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":125}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_27\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":126}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_27\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":127}"
+  },
+  {
+    "request": "bash {\"workspace_id\":\"ws_golden_27\",\"command\":\"devspace verify --resume nope\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"devspace verify --resume failed: Cause([Fail(GitHubApiError: Invalid GitHub Actions run ID \\\"nope\\\")])\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":128}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_27\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":129}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_27\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":130}"
+  },
+  {
+    "request": "write {\"workspace_id\":\"ws_golden_27\",\"path\":\"src/app.ts\",\"content\":\"export const v = \\\"src/app.ts\\\";\\n\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Wrote 31 bytes to src/app.ts\"}]},\"jsonrpc\":\"2.0\",\"id\":131}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_28\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_28 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_28\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":132}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_28\",\"path\":\"missing.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"File not found in workspace: \\\"missing.ts\\\"\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":133}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_28\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_28 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_28\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":134}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_28\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":135}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_28\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_28 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_28\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: README.md, src/\\nCI Verification: NOT configured yet. Built-in skill `devspace-setup` is available. Read `.devspace/skills/devspace-setup.md` if the user wants to configure fast CI verification for this repo.\"}]},\"jsonrpc\":\"2.0\",\"id\":136}"
+  },
+  {
+    "request": "read {\"workspace_id\":\"ws_golden_28\",\"path\":\"src/app.ts\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"   1 | export const app = \\\"fixture\\\";\\n   2 | \"}]},\"jsonrpc\":\"2.0\",\"id\":137}"
+  },
+  {
+    "request": "show_changes {\"workspace_id\":\"ws_golden_29\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"No changes in workspace.\"}]},\"jsonrpc\":\"2.0\",\"id\":138}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_29\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_29 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_29\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":139}"
+  },
+  {
+    "request": "edit {\"workspace_id\":\"ws_golden_29\",\"path\":\"README.md\",\"edits\":[{\"old_text\":\"fixture\",\"new_text\":\"fixture!\"}]}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Applied 1 edit(s) to README.md\"}]},\"jsonrpc\":\"2.0\",\"id\":140}"
+  },
+  {
+    "request": "open_workspace {\"repo\":\"wyomlabs/contract-fixture\",\"workspace_id\":\"ws_golden_29\"}",
+    "status": 200,
+    "body": "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Resumed workspace ws_golden_29 for wyomlabs/contract-fixture\\nBase: main (11111111) | Branch: devspace/ws_golden_29\\nEnvironment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with `devspace verify [target]`).\\nTop-level entries: .github/, README.md, src/\\nCI Verification: configured (.github/workflows/devspace-verify.yml).\"}]},\"jsonrpc\":\"2.0\",\"id\":141}"
+  }
+]

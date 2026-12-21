@@ -39,6 +39,9 @@ Commands:
   tools                      List the tools the owner sees, with their argument schemas
   call <tool> [json-args]    Call one tool
   run <scenario.json>        Run a scenario (see apps/mcp/qa/scenarios)
+  token <file>               Write an owner access token to <file> (mode 0600), to hand a real
+                             host such as \`claude -p\` a bearer token. That host is not under this
+                             script's fixture guard: tell it to mutate only the fixture.
 
 Options:
   --mcp-url <url>     This worktree's MCP origin (default: from apps/mcp/.dev.vars)
@@ -265,6 +268,21 @@ async function main(): Promise<void> {
   const config = loadQaConfig({ mcpUrl: cli.flags.get("--mcp-url")?.[0], appUrl: cli.flags.get("--app-url")?.[0] });
 
   let scenario: z.infer<typeof Scenario>;
+
+  if (command === "token" && first) {
+    const bootstrap = await bootstrapOwner(config);
+    const provider = new QaOAuthClient(config, bootstrap.cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "));
+    const client = await connect(config, provider);
+    await client.close();
+
+    const token = provider.savedTokens?.access_token;
+
+    if (!token) throw new Error("The OAuth flow finished without an access token.");
+    await writeFile(resolve(first), token, { mode: 0o600 });
+    console.log(`Wrote an access token for ${config.mcpUrl}/mcp to ${resolve(first)}${provider.savedTokens?.expires_in ? ` (expires in ${provider.savedTokens.expires_in}s)` : ""}.`);
+
+    return;
+  }
 
   if (command === "tools") scenario = { name: "tools", vars: {}, steps: [] };
   else if (command === "call" && first) {

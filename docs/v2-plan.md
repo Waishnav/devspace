@@ -326,6 +326,10 @@ No strict phases: a rule that planning cannot wake the machine would break debug
 
 **How it is judged:** PR 2's telemetry against the unconstrained baseline in section 1. If agents adapt, cheap calls and active time before the first machine command rise, and machine-on share falls.
 
+**The switch:** `DEVSPACE_AGENT_CONTRACT` (default `"false"`). Off, every MCP response is byte-for-byte what it was before PR 11 (a golden transcript recorded on the commit before it guards this). On, the server sends the instructions, `open_workspace` replaces its one-line environment note with the capability block, and a call that hits a wall gets one more text part naming what is missing and the user's link. The block is derived from the routing decision itself (`decideRoute`), so it cannot promise a route DevSpace would not take. Every `tool.call` event carries `arm: "contract" | "baseline"`, and `pnpm telemetry:report` summarizes each arm separately.
+
+**Where the table bends to what routing does today:** with a Codespace and no CI workflow, `devspace verify` does not run in the Codespace (verify always targets CI), so the block says there is no CI check and to run the tests as a command before the PR.
+
 ---
 
 ## 8. Not in this stack

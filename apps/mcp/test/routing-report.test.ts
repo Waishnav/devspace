@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { computeRoutingReport, median, parseReportEvents, type ReportEvent } from "../src/routing-report.ts";
 
 const T0 = Date.parse("2026-12-01T00:00:00.000Z");
@@ -131,7 +132,7 @@ function project(events: ReadonlyArray<ReportEvent>) {
 
   return {
     // Machine-on fields have their own test below; these streams carry no machine events.
-    workspaces: report.workspaces.map(({ byClass: _byClass, runner: _runner, machineOnActiveMs: _on, machineOnShare: _share, machineWaitMs: _wait, ...rest }) => rest),
+    workspaces: report.workspaces.map(({ arm: _arm, byClass: _byClass, runner: _runner, machineOnActiveMs: _on, machineOnShare: _share, machineWaitMs: _wait, ...rest }) => rest),
     calls: report.overall.calls,
     medianCalls: report.overall.medianCallsBeforeFirstMachine,
     medianShare: report.overall.medianActiveShareBeforeFirstMachine,
@@ -150,7 +151,49 @@ const noiseArb = fc.oneof(
   fc.string(),
 );
 
+const LoggedLine = z.looseObject({ event: z.string(), workspaceId: z.string().optional() });
+
+/** Gives each workspace an experiment arm, as the server stamps it on every tool call. */
+function withArms(lines: ReadonlyArray<string>, contract: ReadonlySet<string>): string[] {
+  return lines.map((line) => {
+    const record = LoggedLine.parse(JSON.parse(line));
+
+    if (record.event !== "tool.call") {
+      return line;
+    }
+
+    return JSON.stringify({ ...record, arm: record.workspaceId !== undefined && contract.has(record.workspaceId) ? "contract" : "baseline" });
+  });
+}
+
 describe("routing report", () => {
+  it("each arm's summary is the report of that arm's workspaces alone", () => {
+    fc.assert(
+      fc.property(streamArb, fc.subarray(WORKSPACES), (stream, contractIds) => {
+        // A workspace's arm is what its tool calls carry, so one with no tool calls is baseline.
+        const contract = new Set(contractIds.filter((id) => stream.some((item) => item.kind === "call" && item.workspaceId === id)));
+        const lines = withArms(toLines(stream), contract);
+        const full = computeRoutingReport(parseReportEvents(lines.join("\n")));
+
+        for (const arm of ["baseline", "contract"] as const) {
+          const own = (id: string | undefined) => id !== undefined && contract.has(id) === (arm === "contract");
+          const alone = computeRoutingReport(parseReportEvents(lines.filter((line) => own(LoggedLine.parse(JSON.parse(line)).workspaceId)).join("\n")));
+
+          expect(full.overall.byArm[arm]).toEqual({
+            workspaces: alone.workspaces.length,
+            workspacesNeedingMachine: alone.overall.workspacesNeedingMachine,
+            medianCallsBeforeFirstMachine: alone.overall.medianCallsBeforeFirstMachine,
+            medianActiveShareBeforeFirstMachine: alone.overall.medianActiveShareBeforeFirstMachine,
+            verifyRuns: alone.overall.verifyRuns,
+            machineOnShare: alone.overall.machineOnShare,
+          });
+          expect(full.workspaces.filter((workspace) => workspace.arm === arm).map((workspace) => workspace.workspaceId)).toEqual(alone.workspaces.map((workspace) => workspace.workspaceId));
+        }
+      }),
+      { numRuns: 300 },
+    );
+  });
+
   it("equals the reference computation for generated event streams", () => {
     fc.assert(
       fc.property(streamArb, (stream) => {

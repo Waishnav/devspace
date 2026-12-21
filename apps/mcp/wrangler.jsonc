@@ -55,7 +55,8 @@
     "AUTONOMOUS_JOBS_ENABLED": "false",
     "DEVSPACE_KILL_SWITCH": "false",
     "DEVSPACE_VERIFY_ENABLED": "true",
-    "CODESPACES_ENABLED": "false"
+    "CODESPACES_ENABLED": "false",
+    "DEVSPACE_AGENT_CONTRACT": "false"
   },
   "env": {
     "preview": {
@@ -68,7 +69,8 @@
         "AUTONOMOUS_JOBS_ENABLED": "false",
         "DEVSPACE_KILL_SWITCH": "false",
         "DEVSPACE_VERIFY_ENABLED": "true",
-        "CODESPACES_ENABLED": "false"
+        "CODESPACES_ENABLED": "false",
+        "DEVSPACE_AGENT_CONTRACT": "false"
       }
     },
     "production": {
@@ -81,7 +83,8 @@
         "AUTONOMOUS_JOBS_ENABLED": "true",
         "DEVSPACE_KILL_SWITCH": "false",
         "DEVSPACE_VERIFY_ENABLED": "true",
-        "CODESPACES_ENABLED": "true"
+        "CODESPACES_ENABLED": "true",
+        "DEVSPACE_AGENT_CONTRACT": "false"
       }
     }
   }
