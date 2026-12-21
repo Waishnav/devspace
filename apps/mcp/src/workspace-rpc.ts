@@ -219,6 +219,8 @@ export type PrepareHandoffInRpcResult =
       readonly ok: true;
       readonly ownership: WorkspaceOwnership;
       readonly baseSha: string;
+      /** The working branch; the runner puts the worktree on it so a push from the Codespace lands there. */
+      readonly branchName: string;
       readonly files: ReadonlyArray<HandoffInFile>;
       readonly totalBytes: number;
       /** True when the edge accepted writes after its last complete sync-back. */

@@ -1838,6 +1838,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         ok: true,
         ownership,
         baseSha: auth.baseSha,
+        branchName: auth.branchName,
         files,
         totalBytes,
         edgeChangedSinceSync: ownership.syncedVersion !== null && ownership.syncedVersion !== ownership.version,

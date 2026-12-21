@@ -33,6 +33,8 @@ export interface EnsureStartedRpcInput extends RunnerIdentity {
   readonly devcontainerPath?: string;
   readonly idleMinutes?: number;
   readonly retentionDays?: number;
+  /** The repository's daily hours cap: a wake is refused once today's Codespace time reaches it. */
+  readonly dailyHoursCap?: number;
 }
 
 /**
@@ -62,7 +64,10 @@ export interface RunnerStatus {
   readonly lastActivityAt: number | null;
   /** When the idle alarm will stop the Codespace; null when no alarm is set. */
   readonly idleStopAt: number | null;
+  /** Codespace time today: from DevSpace's start request to a confirmed stop, open interval included. */
   readonly secondsUsedToday: number;
+  /** When DevSpace last asked GitHub to create or start the Codespace. */
+  readonly startRequestedAt: number | null;
   readonly execsThisHour: number;
   /** Command output held in memory right now (bounded; older output is replayed by the runner). */
   readonly bufferedOutputBytes: number;
