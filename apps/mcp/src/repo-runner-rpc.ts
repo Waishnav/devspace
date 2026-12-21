@@ -30,7 +30,7 @@ export interface EnsureStartedRpcInput extends RunnerIdentity {
   /** Branch the Codespace is created on, if one has to be created. */
   readonly ref: string;
   readonly machine?: string;
-  readonly devcontainerPath?: string;
+  readonly devcontainerPath?: string | undefined;
   readonly idleMinutes?: number;
   readonly retentionDays?: number;
   /** The repository's daily hours cap: a wake is refused once today's Codespace time reaches it. */

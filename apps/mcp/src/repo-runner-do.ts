@@ -641,7 +641,9 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     const nowMs = Date.now();
-    this.saveState({ ...state, runningSince: state.runningSince ?? nowMs, startRequestedAt: nowMs });
+    // A retry while it is still coming up keeps the original request time.
+    const startRequestedAt = state.runningSince === null ? nowMs : (state.startRequestedAt ?? nowMs);
+    this.saveState({ ...state, runningSince: state.runningSince ?? nowMs, startRequestedAt });
 
     if (state.runningSince === null) {
       logMachineEvent({ event: "machine.on", runner: this.ctx.id.toString(), reason });
@@ -671,6 +673,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     const wasOn = state.runningSince !== null;
     this.saveState({ ...state, ...this.accrueUsage(state, nowMs, endMs), lifecycle: "stopped", hello: null });
+    // Nothing left to stop.
+    await this.ctx.storage.deleteAlarm();
 
     if (wasOn) {
       logMachineEvent({ event: "machine.off", runner: this.ctx.id.toString(), reason: "observed_stopped", at: new Date(endMs).toISOString() });
