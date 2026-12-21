@@ -23,14 +23,15 @@ const tokenArb = fc.string({
 });
 
 // A hostile HTTP layer: echoes the Authorization header into the failure, like the
-// fetch error that triggered this law did.
-function stubEchoingFetch(): void {
+// fetch error that triggered this law did. Retry is off, so rate limits and 5xx surface
+// directly and must be redacted too.
+function stubEchoingFetch(status: () => number): void {
   vi.stubGlobal("fetch", async (_url: string, init?: { readonly headers?: Record<string, string> }) => {
     const authorization = init?.headers?.authorization ?? "";
 
     return new Response(JSON.stringify({ message: `Bad credentials: ${authorization}` }), {
-      status: 401,
-      headers: { "content-type": "application/json" },
+      status: status(),
+      headers: { "content-type": "application/json", "x-accepted-github-permissions": "codespaces=write" },
     });
   });
 }
@@ -41,20 +42,28 @@ describe("codespaces client errors", () => {
   });
 
   it("never puts the token in a failure message", async () => {
-    stubEchoingFetch();
+    let responseStatus = 401;
+
+    stubEchoingFetch(() => responseStatus);
 
     await fc.assert(
-      fc.asyncProperty(tokenArb, fc.nat({ max: operations.length - 1 }), async (token, index) => {
-        const exit = await Effect.runPromiseExit(operations[index]!(createCodespacesClient(token)));
+      fc.asyncProperty(
+        tokenArb,
+        fc.nat({ max: operations.length - 1 }),
+        fc.constantFrom(401, 403, 404, 422, 429, 500, 502, 503),
+        async (token, index, status) => {
+          responseStatus = status;
 
-        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
+          const exit = await Effect.runPromiseExit(operations[index]!(createCodespacesClient(token)));
+          const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
 
-        if (!(error instanceof GitHubApiError)) {
-          throw new Error(`Expected a GitHubApiError, got ${String(error)}`);
-        }
+          if (!(error instanceof GitHubApiError)) {
+            throw new Error(`Expected a GitHubApiError, got ${String(error)}`);
+          }
 
-        expect(error.message).not.toContain(token);
-      }),
+          expect(error.message).not.toContain(token);
+        },
+      ),
       { numRuns: 300 },
     );
   });

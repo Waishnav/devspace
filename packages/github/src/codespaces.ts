@@ -1,7 +1,8 @@
 import { GitHubApiError, parseRepoFullName } from "@devspace/core";
 import { blake2b } from "@noble/hashes/blake2.js";
 import { Effect } from "effect";
-import { Octokit, RequestError } from "octokit";
+import { RequestError } from "octokit";
+import { createWorkerOctokit } from "./client.ts";
 import nacl from "tweetnacl";
 
 /**
@@ -200,11 +201,11 @@ export function sealGitHubSecret(plaintextValue: string, publicKeyBase64: string
 }
 
 export function createCodespacesClient(token: string): CodespacesClient {
-  const octokit = new Octokit({ auth: token });
+  const octokit = createWorkerOctokit(token);
   const tokenIsHeaderSafe = HEADER_SAFE_TOKEN.test(token);
 
   const run = <A>(operation: string, request: () => Promise<A>): Effect.Effect<A, GitHubApiError> => {
-    // Reject before Octokit sees it: its retry plugin would retry the resulting fetch error for ~14 s.
+    // Reject before Octokit sees it: fetch would fail on the header with the token in its message.
     if (!tokenIsHeaderSafe) {
       return Effect.fail(
         new GitHubApiError({ operation, message: "The GitHub token is not a valid HTTP header value." }),
