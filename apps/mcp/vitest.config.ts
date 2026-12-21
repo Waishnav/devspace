@@ -4,6 +4,11 @@ import { defineConfig } from "vitest/config";
 const migrations = await readD1Migrations(new URL("../../packages/db/migrations", import.meta.url).pathname);
 
 export default defineConfig({
+  test: {
+    globalSetup: ["./test/rg-oracle.global-setup.ts"],
+    // The rg oracle test replays hundreds of invocations through one DO.
+    testTimeout: 120_000,
+  },
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },

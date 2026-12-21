@@ -45,7 +45,8 @@ export function createAuth(config: CreateAuthConfig) {
       github: {
         clientId: config.githubClientId,
         clientSecret: config.githubClientSecret,
-        scope: ["read:user", "user:email", "repo", "workflow"],
+        // Sign-in is a GitHub App: repository access comes from its installations,
+        // and OAuth scopes are ignored, so none are requested beyond the defaults.
       },
     },
     databaseHooks: {

@@ -83,6 +83,50 @@ function getGhHelpText(): string {
   ].join("\n");
 }
 
+function hasAnyFlag(parsed: ParsedFlags, names: ReadonlyArray<string>): string | undefined {
+  return names.find((name) => parsed.flags.has(name) || parsed.boolFlags.has(name));
+}
+
+/**
+ * gh forms the host-RPC shim cannot serve. Without this check an unknown flag is
+ * parsed as a no-op and the command answers in a different shape than asked
+ * (`--json` prints the text view), so refuse and name what works instead.
+ */
+export function unsupportedGhForm(args: ReadonlyArray<string>, repo: string): string | undefined {
+  const parsed = parseGhArgs(args);
+  const isApi = parsed.positionals[0] === "api";
+
+  if (isApi) {
+    if (hasAnyFlag(parsed, ["--jq", "-q", "--template", "-t"])) {
+      return "gh api --jq/--template is not supported; pipe instead: gh api <endpoint> | jq '<filter>'";
+    }
+
+    if (hasAnyFlag(parsed, ["-f", "-F", "--field", "--raw-field", "--input"])) {
+      return `gh api is read-only (GET) here and ignores fields; put query parameters in the endpoint, e.g. gh api 'repos/${repo}/pulls?state=closed&per_page=50'`;
+    }
+
+    if (hasAnyFlag(parsed, ["--paginate", "--slurp"])) {
+      return "gh api --paginate is not supported; request pages explicitly with ?per_page=100&page=<n>";
+    }
+
+    if (hasAnyFlag(parsed, ["-H", "--header", "-i", "--include"])) {
+      return "gh api custom headers are not supported; responses are always the JSON body. For raw file content: gh api <contents endpoint> | jq -r .content | base64 -d";
+    }
+
+    return undefined;
+  }
+
+  if (hasAnyFlag(parsed, ["--json", "--jq", "-q", "--template"])) {
+    return `gh --json/--jq is not supported; these commands print fixed text. For structured data use gh api with jq, e.g. gh api repos/${repo}/pulls/<number> | jq '.title'`;
+  }
+
+  if (hasAnyFlag(parsed, ["--web", "-w"])) {
+    return "gh --web cannot open a browser here; drop --web for the text view.";
+  }
+
+  return undefined;
+}
+
 export async function runGhRpcCommand(
   octokit: Octokit,
   request: GhRpcRequest,
@@ -97,6 +141,12 @@ export async function runGhRpcCommand(
 
   if (!repoId) {
     return { stdout: "", stderr: `Invalid repository "${repoOverride}"\n`, exitCode: 1 };
+  }
+
+  const unsupported = unsupportedGhForm(request.args, repoId.fullName);
+
+  if (unsupported) {
+    return { stdout: "", stderr: `${unsupported}\n`, exitCode: 1 };
   }
 
   const [group, subcommand, ...rest] = parsed.positionals;

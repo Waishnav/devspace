@@ -140,6 +140,14 @@ export function createWorkerOctokit(token: string): Octokit {
 export function createGitHubGateway(token: string): GitHubGateway {
   const octokit = createWorkerOctokit(token);
 
+  // A GitHub App user token (ghu_) can read every public repo the user can, but can
+  // only write where the app is installed. Installations are the source of truth
+  // for which repos DevSpace can work in.
+  const isAppUserToken = token.startsWith("ghu_");
+
+  const listUserInstallations = async () =>
+    (await octokit.rest.apps.listInstallationsForAuthenticatedUser({ per_page: 100 })).data.installations;
+
   const listRepos = (limit = 30): Effect.Effect<ReadonlyArray<RepoSummary>, GitHubApiError> =>
     Effect.tryPromise({
       try: async () => {
@@ -168,13 +176,9 @@ export function createGitHubGateway(token: string): GitHubGateway {
           });
         };
 
-        // A GitHub App user token (ghu_) can read every public repo the user has, but
-        // can only write where the app is installed. /user/repos returns the former, so
-        // list through the user's installations to show only repos DevSpace can work in.
-        if (token.startsWith("ghu_")) {
-          const installations = await octokit.rest.apps.listInstallationsForAuthenticatedUser({ per_page: 100 });
-
-          for (const installation of installations.data.installations) {
+        // /user/repos would also list repos the app cannot write to.
+        if (isAppUserToken) {
+          for (const installation of await listUserInstallations()) {
             if (items.length >= perPage) {
               break;
             }
@@ -206,6 +210,45 @@ export function createGitHubGateway(token: string): GitHubGateway {
         return items;
       },
       catch: (err) => toGitHubError("listRepos", err instanceof Error ? err : String(err)),
+    });
+
+  const isAppInstalledOn = (repoFullName: string): Effect.Effect<boolean, GitHubApiError> =>
+    Effect.tryPromise({
+      try: async () => {
+        if (!isAppUserToken) {
+          return true;
+        }
+
+        const target = repoFullName.toLowerCase();
+        const owner = target.split("/")[0];
+
+        for (const installation of await listUserInstallations()) {
+          const account = installation.account;
+          const login = account && "login" in account ? account.login.toLowerCase() : undefined;
+
+          if (login !== owner) {
+            continue;
+          }
+
+          if (installation.repository_selection === "all") {
+            return true;
+          }
+
+          const pages = octokit.paginate.iterator(octokit.rest.apps.listInstallationReposForAuthenticatedUser, {
+            installation_id: installation.id,
+            per_page: 100,
+          });
+
+          for await (const page of pages) {
+            if (page.data.some((repo) => repo.full_name.toLowerCase() === target)) {
+              return true;
+            }
+          }
+        }
+
+        return false;
+      },
+      catch: (err) => toGitHubError("isAppInstalledOn", err instanceof Error ? err : String(err)),
     });
 
   const hydrateRepo = (
@@ -681,6 +724,7 @@ export function createGitHubGateway(token: string): GitHubGateway {
 
   return {
     listRepos,
+    isAppInstalledOn,
     hydrateRepo,
     pushChangesToRef,
     verifyShadowRef,

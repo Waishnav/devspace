@@ -45,6 +45,11 @@ export interface VerifyDispatchInput {
 
 export interface GitHubGateway {
   readonly listRepos: (limit?: number) => Effect.Effect<ReadonlyArray<RepoSummary>, GitHubApiError>;
+  /**
+   * Whether DevSpace's GitHub App can write to the repo. Always true for tokens that
+   * are not app user tokens, whose access is not scoped by installations.
+   */
+  readonly isAppInstalledOn: (repoFullName: string) => Effect.Effect<boolean, GitHubApiError>;
   readonly hydrateRepo: (
     repoFullName: string,
     ref?: string,

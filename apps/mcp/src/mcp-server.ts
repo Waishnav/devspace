@@ -70,6 +70,44 @@ async function checkActiveWorkspaceQuota(env: WorkerEnv, organizationId: string)
   return null;
 }
 
+/**
+ * With a GitHub App user token a public repo clones fine but can never be pushed
+ * unless the app is installed on it, so refuse before any work is done there.
+ * A failed lookup does not block: it falls back to the behaviour without the check.
+ */
+async function checkAppInstalled(
+  env: WorkerEnv,
+  principal: AuthenticatedPrincipal,
+  repoFullName: string,
+): Promise<string | null> {
+  if (!principal.githubToken) {
+    return null;
+  }
+
+  const exit = await Effect.runPromiseExit(createGitHubGateway(principal.githubToken).isAppInstalledOn(repoFullName));
+
+  if (exit._tag === "Failure") {
+    logCostEvent({
+      event: "workspace.install_check_skipped",
+      organizationId: principal.organizationId,
+      origin: "mcp",
+      error: String(exit.cause),
+    });
+
+    return null;
+  }
+
+  if (exit.value) {
+    return null;
+  }
+
+  const install = env.GITHUB_APP_SLUG
+    ? `Install it on the repository: https://github.com/apps/${env.GITHUB_APP_SLUG}/installations/new?state=${encodeURIComponent(principal.organizationId)}`
+    : "Install the DevSpace GitHub App on the repository";
+
+  return `DevSpace's GitHub App is not installed on ${repoFullName}, so changes made there could never be pushed. ${install}, then call open_workspace again.`;
+}
+
 export type WaitUntilFn = (task: Promise<void>) => void;
 
 function runWaitUntil(waitUntil: WaitUntilFn | undefined, task: Promise<void>): void {
@@ -182,6 +220,15 @@ export function createDevSpaceMcpServer(
           return {
             isError: true,
             content: [{ type: "text", text: quotaError }],
+          };
+        }
+
+        const installError = await checkAppInstalled(env, principal, parsedRepo.fullName);
+
+        if (installError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: installError }],
           };
         }
       }
