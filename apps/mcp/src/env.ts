@@ -7,6 +7,11 @@ export interface WorkerEnv {
   readonly REPO_RUNNER_DO: DurableObjectNamespace<RepoRunnerDO>;
   readonly APP_URL: string;
   readonly MCP_PUBLIC_URL: string;
+  /**
+   * The public WebSocket URL a Codespace's runner dials (default: derived from MCP_PUBLIC_URL).
+   * Local development keeps the Worker's own URLs on loopback and points only this at a tunnel.
+   */
+  readonly RUNNER_WS_URL?: string;
   readonly BETTER_AUTH_SECRET: string;
   readonly GITHUB_CLIENT_ID: string;
   readonly GITHUB_CLIENT_SECRET: string;

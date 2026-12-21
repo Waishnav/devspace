@@ -30,9 +30,11 @@ export interface EnsureStartedRpcInput extends RunnerIdentity {
   /** Branch the Codespace is created on, if one has to be created. */
   readonly ref: string;
   readonly machine?: string;
-  readonly devcontainerPath?: string;
+  readonly devcontainerPath?: string | undefined;
   readonly idleMinutes?: number;
   readonly retentionDays?: number;
+  /** The repository's daily hours cap: a wake is refused once today's Codespace time reaches it. */
+  readonly dailyHoursCap?: number;
 }
 
 /**
@@ -49,6 +51,13 @@ export type EnsureStartedRpcResult =
     }
   | RpcErrorResult;
 
+/**
+ * ensureStarted's answer when a Codespace has to be created and the input named no devcontainer:
+ * a Codespace without DevSpace's devcontainer never starts a runner. Prepare the bootstrap branch
+ * (runner-bootstrap.ts) and ask again.
+ */
+export const BOOTSTRAP_REQUIRED_STATUS = 428;
+
 export type CodespaceLifecycle = "none" | "starting" | "running" | "stopped";
 
 export interface RunnerStatus {
@@ -62,7 +71,10 @@ export interface RunnerStatus {
   readonly lastActivityAt: number | null;
   /** When the idle alarm will stop the Codespace; null when no alarm is set. */
   readonly idleStopAt: number | null;
+  /** Codespace time today: from DevSpace's start request to a confirmed stop, open interval included. */
   readonly secondsUsedToday: number;
+  /** When DevSpace last asked GitHub to create or start the Codespace. */
+  readonly startRequestedAt: number | null;
   readonly execsThisHour: number;
   /** Command output held in memory right now (bounded; older output is replayed by the runner). */
   readonly bufferedOutputBytes: number;
@@ -156,6 +168,13 @@ export type HandoffOutRpcResult =
   | RpcErrorResult;
 
 /** `superseded`: the reply crossed a drop, a re-created workspace or a new claim, and was discarded. */
+/** What a stop did with one workspace; `reason` says why it is not back on the edge. */
+export interface StopOutcome {
+  readonly workspaceId: string;
+  readonly outcome: SyncBackOutcome;
+  readonly reason?: string | undefined;
+}
+
 export type SyncBackOutcome = "edge" | "needs_wake" | "gone" | "superseded";
 
 export interface StopRpcInput extends RunnerIdentity {
@@ -166,7 +185,7 @@ export type StopRpcResult =
   | {
       readonly ok: true;
       readonly stopped: boolean;
-      readonly workspaces: ReadonlyArray<{ readonly workspaceId: string; readonly outcome: SyncBackOutcome }>;
+      readonly workspaces: ReadonlyArray<StopOutcome>;
     }
   | RpcErrorResult;
 

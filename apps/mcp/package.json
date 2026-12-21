@@ -4,11 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --port 7677",
-    "build": "wrangler deploy --dry-run --outdir dist",
+    "dev": "pnpm --filter @devspace/runner build && wrangler dev",
+    "build": "pnpm --filter @devspace/runner build && wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit && tsc --noEmit -p qa",
-    "test": "vitest run",
-    "check:qa-boundary": "node scripts/check-production-qa-boundary.mjs"
+    "test": "pnpm --filter @devspace/runner build && vitest run",
+    "check:qa-boundary": "pnpm --filter @devspace/runner build && node scripts/check-production-qa-boundary.mjs"
   },
   "dependencies": {
     "@cloudflare/computer": "catalog:",
@@ -16,6 +16,7 @@
     "@devspace/core": "workspace:*",
     "@devspace/db": "workspace:*",
     "@devspace/github": "workspace:*",
+    "@devspace/runner": "workspace:*",
     "@modelcontextprotocol/sdk": "catalog:",
     "@platformatic/vfs": "^0.5.0",
     "drizzle-orm": "catalog:",

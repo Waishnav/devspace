@@ -81,7 +81,7 @@ describe("ownership model", () => {
         github.install();
         const user = await seedUser(github, `user_model_${run}`, 1000 + run);
         const stub = runnerStub(user.userId, REPO);
-        const startInput = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" };
+        const startInput = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" };
         const started = await stub.ensureStarted(startInput);
 
         if (!started.ok) {

@@ -13,12 +13,13 @@ import {
   type ServerToRunnerFrame,
   type WorktreeSummary,
 } from "@devspace/core";
-import { account, createDb } from "@devspace/db";
+import { account, createDb, repoRunner } from "@devspace/db";
 import type { Codespace, CodespacesClient, CreateRepoCodespaceInput } from "@devspace/github";
 import { and, eq } from "drizzle-orm";
 import { codespacesPort, runGitHub } from "./codespaces-port.ts";
 import type { WorkerEnv } from "./env.ts";
 import {
+  BOOTSTRAP_REQUIRED_STATUS,
   DEVSPACE_CODESPACE_DISPLAY_NAME,
   RUNNER_CONNECT_HEADERS,
   type CancelExecRpcInput,
@@ -42,13 +43,14 @@ import {
   type RebuildRpcInput,
   type RunnerIdentity,
   type RunnerStatus,
+  type StopOutcome,
   type StopRpcInput,
   type StopRpcResult,
   type SyncBackOutcome,
   type WorkspaceRef,
 } from "./repo-runner-rpc.ts";
-import { logCostEvent } from "./telemetry.ts";
-import { buildWorkspaceDoName, type RpcErrorResult, type RpcErrorStatus, type WorkspaceOwner } from "./workspace-rpc.ts";
+import { logCostEvent, logMachineEvent } from "./telemetry.ts";
+import { buildWorkspaceDoName, describeUnsynced, type HandoffSkippedFile, type RpcErrorResult, type RpcErrorStatus, type WorkspaceOwner } from "./workspace-rpc.ts";
 
 // Budgets (docs/v2-plan.md, sections 5 and 6).
 export const DEFAULT_IDLE_STOP_MS = 5 * 60 * 1000;
@@ -63,6 +65,12 @@ const DEFAULT_MACHINE = "basicLinux32gb";
 const GITHUB_BACKSTOP_IDLE_MINUTES = 15;
 const DEFAULT_RETENTION_DAYS = 7;
 const ACK_TIMEOUT_MS = 15_000;
+
+/** How long a starting Codespace may take for its runner to connect before the alarm stops it. */
+const BOOT_GRACE_MS = 10 * 60 * 1000;
+
+/** How long a Codespace GitHub reports Available may go without a runner before it is stopped. */
+export const RUNNER_STUCK_MS = 3 * 60 * 1000;
 const FILE_OP_TIMEOUT_MS = 30_000;
 const HANDOFF_TIMEOUT_MS = 120_000;
 
@@ -89,8 +97,18 @@ interface RunnerState {
   readonly idleMs: number;
   readonly lastActivityAt: number | null;
   readonly hello: HelloInfo | null;
-  /** Hours accounting: the runner being connected stands in for the Codespace running. */
+  /**
+   * Hours accounting: Codespace time DevSpace started, from its create or start request to the
+   * stop or delete it confirmed. A stop DevSpace did not make (GitHub's backstop, a manual stop)
+   * is found later and ends the interval when the runner was last connected.
+   */
   readonly runningSince: number | null;
+  /** When DevSpace last asked GitHub to create or start the Codespace. */
+  readonly startRequestedAt?: number | null;
+  /** When the runner's connection was last lost; null while connected. */
+  readonly disconnectedAt?: number | null;
+  /** When GitHub was first seen reporting the Codespace Available while no runner had connected. */
+  readonly availableSeenAt?: number | null;
   readonly usageDay: string;
   readonly secondsUsedToday: number;
   readonly execWindowStart: number;
@@ -134,10 +152,19 @@ type RunnerReply = { readonly ok: true; readonly body: RunnerResultBody } | { re
 
 type ServerRequest = Extract<ServerToRunnerFrame, { readonly id: string }>;
 
-type SyncBackResult = { outcome: SyncBackOutcome; applied: number; skipped: ReadonlyArray<{ path: string; reason: string }> };
+type SyncBackResult = { outcome: SyncBackOutcome; applied: number; skipped: ReadonlyArray<HandoffSkippedFile> };
 
 /** A reply that crossed a drop, a re-created workspace or a new claim: nothing was applied. */
 const SUPERSEDED: SyncBackResult = { outcome: "superseded", applied: 0, skipped: [] };
+
+/** Why a sync-back left the workspace off the edge, in a line a person can read. */
+function reasonOf(result: SyncBackResult): string | undefined {
+  if (result.outcome !== "needs_wake") {
+    return undefined;
+  }
+
+  return result.skipped.length > 0 ? `Not synced back: ${describeUnsynced(result.skipped)}.` : "The sync-back did not complete.";
+}
 
 function utcDay(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
@@ -233,6 +260,13 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         outcome TEXT
       );
     `);
+
+    // Tables created before claim_id existed: CREATE TABLE IF NOT EXISTS leaves them as they were.
+    const columns = ctx.storage.sql.exec<{ readonly name: string }>("PRAGMA table_info(runner_workspaces)").toArray();
+
+    if (!columns.some((column) => column.name === "claim_id")) {
+      ctx.storage.sql.exec("ALTER TABLE runner_workspaces ADD COLUMN claim_id TEXT");
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -432,7 +466,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       );
 
       if (!reply.ok && (reply.error.code === "not_found" || reply.error.code === "unknown_workspace")) {
-        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: 0, error: "The runner restarted and lost this command." };
+        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: 0, error: "The Codespace's connection to DevSpace restarted and this command's result was lost. Nothing was run twice; run it again if you still need it." };
         this.ctx.storage.sql.exec("UPDATE runner_execs SET finished_at = ?, outcome = ? WHERE exec_id = ? AND finished_at IS NULL", Date.now(), JSON.stringify(outcome), row.exec_id);
         const buffer = this.buffers.get(row.exec_id);
 
@@ -579,8 +613,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     await this.ctx.storage.setAlarm(nowMs + state.idleMs);
   }
 
-  /** Close the running-time interval into today's counter. */
-  private accrueUsage(state: RunnerState, nowMs: number): Partial<RunnerState> {
+  /** Close the running-time interval into today's counter, ending it at `endMs` (default now). */
+  private accrueUsage(state: RunnerState, nowMs: number, endMs: number = nowMs): Partial<RunnerState> {
     const day = utcDay(nowMs);
     const base = state.usageDay === day ? state.secondsUsedToday : 0;
 
@@ -592,7 +626,117 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const dayStart = Date.parse(`${day}T00:00:00.000Z`);
     const from = Math.max(state.runningSince, dayStart);
 
-    return { usageDay: day, secondsUsedToday: base + Math.max(0, Math.round((nowMs - from) / 1000)), runningSince: null };
+    return { usageDay: day, secondsUsedToday: base + Math.max(0, Math.round((Math.min(endMs, nowMs) - from) / 1000)), runningSince: null };
+  }
+
+  /** Today's Codespace seconds, including the interval still open. */
+  private usedSecondsToday(state: RunnerState, nowMs: number): number {
+    const accrued = this.accrueUsage(state, nowMs);
+
+    return accrued.secondsUsedToday ?? 0;
+  }
+
+  /** The daily hours cap from the repository settings: refuses a wake once today's time is used up. */
+  private dailyCapRefusal(state: RunnerState, capHours: number | undefined, nowMs: number): RpcErrorResult | null {
+    if (capHours === undefined || capHours <= 0) {
+      return null;
+    }
+
+    const used = this.usedSecondsToday(state, nowMs);
+
+    if (used < capHours * 3600) {
+      return null;
+    }
+
+    const resetAt = Date.parse(`${utcDay(nowMs)}T00:00:00.000Z`) + 24 * 60 * 60 * 1000;
+    const minutes = Math.max(1, Math.ceil((resetAt - nowMs) / 60_000));
+
+    return fail(
+      429,
+      `Today's Codespace time for ${state.repo} is used up (${(used / 3600).toFixed(1)}h of the ${capHours}h daily cap set in DevSpace's repository settings). ` +
+        `It resets at 00:00 UTC (${new Date(resetAt).toISOString()}, in ${Math.floor(minutes / 60)}h ${minutes % 60}m). Until then commands that need a machine cannot run; raise the cap in the dashboard to continue now.`,
+    );
+  }
+
+  /** DevSpace asked GitHub for a running Codespace: the machine is on from here. */
+  private noteMachineOn(reason: "created" | "started" | "adopted"): void {
+    const state = this.loadState();
+
+    if (!state) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    // A retry while it is still coming up keeps the original request time.
+    const startRequestedAt = state.runningSince === null ? nowMs : (state.startRequestedAt ?? nowMs);
+    this.saveState({ ...state, runningSince: state.runningSince ?? nowMs, startRequestedAt });
+
+    if (state.runningSince === null) {
+      logMachineEvent({ event: "machine.on", runner: this.ctx.id.toString(), reason });
+    }
+  }
+
+  /**
+   * GitHub reports the Codespace stopped although DevSpace did not stop it: close the interval
+   * at the runner's last disconnect, and leave every workspace it held `needs_wake`, because
+   * nothing synced them back.
+   */
+  private async noteObservedStop(): Promise<void> {
+    const state = this.loadState();
+
+    if (!state || (state.runningSince === null && state.lifecycle === "stopped")) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const endMs = state.disconnectedAt ?? nowMs;
+
+    for (const row of this.ownedRows()) {
+      await this.workspaceStub({ organizationId: row.organization_id, workspaceId: row.workspace_id })
+        .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "The Codespace stopped before syncing back." })
+        .catch(() => undefined);
+    }
+
+    const wasOn = state.runningSince !== null;
+    this.saveState({ ...state, ...this.accrueUsage(state, nowMs, endMs), lifecycle: "stopped", hello: null });
+    // Nothing left to stop.
+    await this.ctx.storage.deleteAlarm();
+
+    if (wasOn) {
+      logMachineEvent({ event: "machine.off", runner: this.ctx.id.toString(), reason: "observed_stopped", at: new Date(endMs).toISOString() });
+    }
+  }
+
+  /**
+   * Mirrors this object's lifecycle into D1's `repo_runner` rows (one per organization the
+   * Worker registered for this user and repository), so list views never wake this object.
+   * Best-effort: a failed write is logged and repaired by the next lifecycle change.
+   */
+  private async mirror(): Promise<void> {
+    const state = this.loadState();
+
+    if (!state) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const mirrored = state.codespaceName === null ? "not_created" : state.lifecycle === "none" ? "not_created" : state.lifecycle;
+
+    try {
+      await createDb(this.env.DB)
+        .update(repoRunner)
+        .set({
+          codespaceName: state.codespaceName,
+          state: mirrored,
+          githubUrl: state.codespaceName === null ? null : `https://github.com/codespaces/${state.codespaceName}`,
+          lastActiveAt: state.lastActivityAt === null ? null : new Date(state.lastActivityAt),
+          secondsUsedToday: this.usedSecondsToday(state, nowMs),
+          updatedAt: new Date(nowMs),
+        })
+        .where(and(eq(repoRunner.userId, state.userId), eq(repoRunner.repoFullName, state.repo.toLowerCase())));
+    } catch (err) {
+      logCostEvent({ event: "runner.mirror_failed", objectId: this.ctx.id.toString(), origin: "rpc", error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -727,16 +871,30 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
           }
         }
 
-        this.failPending("the runner reconnected");
+        this.failPending("the Codespace's connection to DevSpace restarted");
         const nowMs = Date.now();
         const wasStarting = state.lifecycle === "starting";
+
+        if (state.runningSince === null) {
+          // Started outside DevSpace's own request (adopted): on from the moment we know.
+          logMachineEvent({ event: "machine.on", runner: this.ctx.id.toString(), reason: "adopted" });
+        }
+
         this.saveState({
           ...state,
           codespaceName: attachment.codespaceName,
           lifecycle: "running",
           runningSince: state.runningSince ?? nowMs,
+          disconnectedAt: null,
+          availableSeenAt: null,
           hello: { runnerVersion: frame.runnerVersion, worktrees: frame.worktrees, runningExecIds: frame.runningExecIds, at: nowMs },
         });
+        logMachineEvent({
+          event: "machine.runner_connected",
+          runner: this.ctx.id.toString(),
+          elapsedMs: wasStarting && state.startRequestedAt ? nowMs - state.startRequestedAt : null,
+        });
+        await this.mirror();
 
         // A Codespace DevSpace started coming up is activity; a reconnect of a running one is not.
         if (wasStarting) {
@@ -810,11 +968,13 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return;
     }
 
-    this.failPending("the runner disconnected");
+    this.failPending("the Codespace's connection to DevSpace dropped");
     const state = this.loadState();
 
     if (state) {
-      this.saveState({ ...state, ...this.accrueUsage(state, Date.now()), hello: null });
+      // The runner going away does not stop the machine; its interval stays open until a stop is
+      // confirmed or found (noteObservedStop ends it here).
+      this.saveState({ ...state, disconnectedAt: Date.now(), hello: null });
     }
 
     logCostEvent({ event: "runner.disconnected", objectId: this.ctx.id.toString(), origin: "request", terminalReason: detail });
@@ -842,13 +1002,13 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const socket = this.runnerSocket();
 
     if (!socket) {
-      return Promise.resolve({ ok: false, error: { code: "unreachable", message: "The runner is not connected." } });
+      return Promise.resolve({ ok: false, error: { code: "unreachable", message: "DevSpace is not connected to the Codespace." } });
     }
 
     return new Promise<RunnerReply>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(frame.id);
-        resolve({ ok: false, error: { code: "timeout", message: `The runner did not answer within ${timeoutMs} ms.` } });
+        resolve({ ok: false, error: { code: "timeout", message: `The Codespace did not answer within ${timeoutMs} ms.` } });
       }, timeoutMs);
 
       this.pending.set(frame.id, { resolve, timer });
@@ -887,7 +1047,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       ownedWorkspaces: this.ownedRows().map((row) => ({ workspaceId: row.workspace_id, status: row.status })),
       lastActivityAt: state?.lastActivityAt ?? null,
       idleStopAt: await this.ctx.storage.getAlarm(),
-      secondsUsedToday: state ? (state.usageDay === utcDay(nowMs) ? state.secondsUsedToday : 0) : 0,
+      secondsUsedToday: state ? this.usedSecondsToday(state, nowMs) : 0,
+      startRequestedAt: state?.startRequestedAt ?? null,
       execsThisHour: windowFresh ? state.execsInWindow : 0,
       bufferedOutputBytes: [...this.buffers.values()].reduce((sum, buffer) => sum + buffer.endOffset - buffer.startOffset, 0),
     };
@@ -912,6 +1073,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       if (this.starting === attempt) {
         this.starting = null;
       }
+
+      await this.mirror();
     }
   }
 
@@ -929,6 +1092,15 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       await this.touchActivity();
 
       return { ok: true, status: "running", codespaceName: state.codespaceName, created: false };
+    }
+
+    // A Codespace DevSpace already started is waited for, not refused; only a new wake is.
+    if (state.lifecycle !== "starting") {
+      const capRefusal = this.dailyCapRefusal(state, input.dailyHoursCap, Date.now());
+
+      if (capRefusal) {
+        return capRefusal;
+      }
     }
 
     const client = codespacesPort().client(input.githubToken);
@@ -969,6 +1141,11 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return this.startKnown(client, adoptable);
     }
 
+    // Only the caller can prepare the devcontainer (a GitHub write it makes once, not per wake).
+    if (input.devcontainerPath === undefined) {
+      return fail(BOOTSTRAP_REQUIRED_STATUS, "A Codespace has to be created; pass the DevSpace devcontainer to create it with.");
+    }
+
     const createInput: CreateRepoCodespaceInput = {
       repo: state.repo,
       ref: input.ref,
@@ -988,6 +1165,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     // Persist the name before anything else can fail, so no retry creates a second one.
     this.updateState({ codespaceName: created.value.name, lifecycle: "starting" });
+    this.noteMachineOn("created");
     await this.touchActivity();
     logCostEvent({ event: "runner.codespace.created", operationId: input.operationId, objectId: this.ctx.id.toString(), origin: "rpc", externalCalls: 3 });
 
@@ -995,7 +1173,20 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   }
 
   private async startKnown(client: CodespacesClient, codespace: Codespace): Promise<EnsureStartedRpcResult> {
-    let status: "starting" | "stopping" = "starting";
+    if (codespace.state === "Shutdown" || codespace.state === "ShuttingDown") {
+      await this.noteObservedStop();
+    }
+
+    if (codespace.state === "Failed" || codespace.state === "Unavailable") {
+      return fail(503, `The Codespace is ${codespace.state}; rebuild it.`);
+    }
+
+    if (codespace.state === "ShuttingDown") {
+      // GitHub refuses a start until it is Shutdown: start nothing, and the caller asks again.
+      this.updateState({ codespaceName: codespace.name, availableSeenAt: null });
+
+      return { ok: true, status: "stopping", codespaceName: codespace.name, created: false };
+    }
 
     if (codespace.state === "Shutdown") {
       const started = await runGitHub(client.startCodespace(codespace.name));
@@ -1003,16 +1194,70 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       if (!started.ok && started.error.status !== 409) {
         return fail(503, `GitHub could not start the Codespace: ${started.error.message}`);
       }
-    } else if (codespace.state === "ShuttingDown") {
-      status = "stopping";
-    } else if (codespace.state === "Failed" || codespace.state === "Unavailable") {
-      return fail(503, `The Codespace is ${codespace.state}; rebuild it.`);
+
+      this.updateState({ codespaceName: codespace.name, lifecycle: "starting", availableSeenAt: null });
+      this.noteMachineOn("started");
+      await this.touchActivity();
+
+      return { ok: true, status: "starting", codespaceName: codespace.name, created: false };
     }
 
-    this.updateState({ codespaceName: codespace.name, lifecycle: "starting" });
-    await this.touchActivity();
+    // Already up, or coming up, without a runner that has said hello.
+    const nowMs = Date.now();
+    const known = this.loadState();
+    const availableSeenAt = codespace.state === "Available" ? (known?.availableSeenAt ?? nowMs) : null;
+    this.updateState({ codespaceName: codespace.name, lifecycle: "starting", availableSeenAt });
+    this.noteMachineOn("adopted");
 
-    return { ok: true, status, codespaceName: codespace.name, created: false };
+    if (availableSeenAt !== null && nowMs - availableSeenAt > RUNNER_STUCK_MS) {
+      return this.stopUnreachable(client, codespace.name, nowMs - availableSeenAt);
+    }
+
+    // A caller waiting for a runner never keeps the machine alive: the idle alarm is armed once,
+    // not pushed back by every retry.
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.touchActivity();
+    }
+
+    return { ok: true, status: "starting", codespaceName: codespace.name, created: false };
+  }
+
+  /**
+   * The Codespace is up but its runner never connected, so nothing can use it: stop it rather than
+   * bill for it. Workspaces it holds keep their files on its disk (`needs_wake`); the next command
+   * starts it again, and the runner with it.
+   */
+  private async stopUnreachable(client: CodespacesClient, name: string, upForMs: number): Promise<RpcErrorResult> {
+    const stopped = await runGitHub(client.stopCodespace(name));
+    const state = this.loadState();
+
+    if (state) {
+      for (const row of this.ownedRows()) {
+        await this.workspaceStub({ organizationId: row.organization_id, workspaceId: row.workspace_id })
+          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "Its Codespace was stopped because DevSpace could not connect to it." })
+          .catch(() => undefined);
+      }
+
+      if (stopped.ok || stopped.error.status === 409) {
+        this.saveState({ ...state, ...this.accrueUsage(state, Date.now()), lifecycle: "stopped", hello: null, availableSeenAt: null });
+
+        if (state.runningSince !== null) {
+          logMachineEvent({ event: "machine.off", runner: this.ctx.id.toString(), reason: "stopped" });
+        }
+
+        await this.ctx.storage.deleteAlarm();
+      }
+    }
+
+    logCostEvent({ event: "runner.unreachable_stopped", objectId: this.ctx.id.toString(), origin: "rpc", terminalReason: stopped.ok ? "stopped" : `http_${stopped.error.status ?? "?"}` });
+    const minutes = Math.max(1, Math.round(upForMs / 60_000));
+
+    return fail(
+      503,
+      stopped.ok || stopped.error.status === 409
+        ? `The Codespace ${name} was up for ${minutes} min but DevSpace never connected to it, so nothing could use it. DevSpace stopped it so it stops billing; the next command starts it again.`
+        : `The Codespace ${name} is up but DevSpace never connected to it, and GitHub refused to stop it (${stopped.error.message}). Stop it from the dashboard.`,
+    );
   }
 
   /** The Codespace is gone: release every workspace it held to the edge and clear it. */
@@ -1036,6 +1281,10 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     if (state) {
       this.saveState({ ...state, ...this.accrueUsage(state, Date.now()), codespaceName: null, lifecycle: "none", hello: null });
+
+      if (state.runningSince !== null) {
+        logMachineEvent({ event: "machine.off", runner: this.ctx.id.toString(), reason: "deleted" });
+      }
     }
 
     await this.ctx.storage.deleteAlarm();
@@ -1059,11 +1308,11 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     if (!this.isConnected(identity)) {
-      return fail(409, "The runner is not connected; start the Codespace and wait for it.");
+      return fail(409, "DevSpace is not connected to the Codespace; start the Codespace and wait for it.");
     }
 
     if (this.ctx.storage.sql.exec("SELECT 1 FROM runner_discards WHERE workspace_id = ? AND done = 0", input.workspaceId).toArray().length > 0) {
-      return fail(409, "This workspace's worktree is still being discarded; retry shortly.");
+      return fail(409, "This workspace's copy in the Codespace is still being discarded; retry shortly.");
     }
 
     const cached = this.ownedRow(input.workspaceId);
@@ -1114,7 +1363,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         if (!worktree && !previous) {
           return fail(
             409,
-            "The edge holds a stale copy of this workspace and the Codespace worktree that owns it no longer exists. Destroying the Codespace with force releases the edge copy.",
+            "The Codespace copy of this workspace no longer exists, and the copy kept outside the Codespace is older. Delete the Codespace and confirm discarding its changes to continue from the older copy.",
           );
         }
 
@@ -1123,7 +1372,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         // The edge owns it: always offer its files. The runner, which knows its disk, refuses
         // with unsynced_changes if the worktree holds work the edge never acknowledged.
         if (prepared.files.length > MAX_HANDOFF_FILES || prepared.totalBytes > MAX_HANDOFF_BYTES) {
-          return fail(413, `The workspace's changes exceed the handoff ceiling (${MAX_HANDOFF_FILES} files, ${MAX_HANDOFF_BYTES} bytes).`);
+          return fail(413, `The workspace's changes are too large to move to the Codespace (limit: ${MAX_HANDOFF_FILES} files, ${MAX_HANDOFF_BYTES} bytes).`);
         }
 
         const reply = await this.request(
@@ -1133,6 +1382,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
             workspaceId: input.workspaceId,
             repository: identity.repo,
             baseSha: prepared.baseSha,
+            branch: prepared.branchName,
             files: [...prepared.files],
           },
           HANDOFF_TIMEOUT_MS,
@@ -1142,12 +1392,12 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
           if (reply.error.code === "unsynced_changes") {
             // The worktree holds work the edge never received. Never force over it.
             if (prepared.edgeChangedSinceSync || prepared.ownership.syncedVersion === null) {
-              return fail(409, "Both the edge and the Codespace worktree changed this workspace since the last sync-back; resolve it before handing in.");
+              return fail(409, "Both the copy outside the Codespace and the copy inside it changed since they were last synced; resolve it before continuing in the Codespace.");
             }
 
             mode = "resume";
           } else {
-            return fail(runnerErrorStatus(reply.error.code), `handoff_in failed: ${reply.error.message}`);
+            return fail(runnerErrorStatus(reply.error.code), `Moving the workspace to the Codespace failed: ${reply.error.message}`);
           }
         } else {
           mode = "fresh";
@@ -1184,12 +1434,12 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       }
 
       // Only an edge edit racing the handoff is worth another attempt.
-      if (claimed.status !== 409 || !claimed.error.startsWith("Workspace changed during the handoff")) {
+      if (claimed.status !== 409 || !claimed.error.startsWith("The workspace changed while it was being moved")) {
         return claimed;
       }
     }
 
-    return fail(409, "The workspace kept changing on the edge during the handoff; retry.");
+    return fail(409, "The workspace kept changing while it was being moved to the Codespace; retry.");
   }
 
   /** Keeps the hello's worktree list current after this connection creates one. */
@@ -1306,7 +1556,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const state = this.loadState();
 
     if (!state || !this.isConnected(state)) {
-      return fail(409, "The runner is not connected.");
+      return fail(409, "DevSpace is not connected to the Codespace.");
     }
 
     if (this.hasRunningExec(ref.workspaceId)) {
@@ -1328,9 +1578,9 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
    * or partial sync-back still stops it: its disk keeps the files and the workspace
    * is left `needs_wake`.
    */
-  private async syncBackAndStop(origin: "alarm" | "rpc", token: string | null): Promise<{ stopped: boolean; workspaces: Array<{ workspaceId: string; outcome: SyncBackOutcome }> }> {
+  private async syncBackAndStop(origin: "alarm" | "rpc", token: string | null): Promise<{ stopped: boolean; workspaces: StopOutcome[] }> {
     const state = this.loadState();
-    const workspaces: Array<{ workspaceId: string; outcome: SyncBackOutcome }> = [];
+    const workspaces: StopOutcome[] = [];
 
     if (!state?.codespaceName) {
       return { stopped: false, workspaces };
@@ -1341,13 +1591,21 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     for (const row of this.ownedRows()) {
       if (connected) {
-        const result = await this.syncBack(row, state);
-        workspaces.push({ workspaceId: row.workspace_id, outcome: result.outcome });
+        let result = await this.syncBack(row, state);
+
+        // A new claim crossed this sync-back (a write arrived mid-stop): sync the new claim back.
+        const current = this.ownedRow(row.workspace_id);
+
+        if (result.outcome === "superseded" && current && this.isConnected(this.loadState())) {
+          result = await this.syncBack(current, state);
+        }
+
+        workspaces.push({ workspaceId: row.workspace_id, outcome: result.outcome, reason: reasonOf(result) });
       } else {
         await this.workspaceStub({ organizationId: row.organization_id, workspaceId: row.workspace_id })
-          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "The runner was not connected to sync back." })
+          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "DevSpace was not connected to the Codespace, so its changes could not be copied back." })
           .catch(() => undefined);
-        workspaces.push({ workspaceId: row.workspace_id, outcome: "needs_wake" });
+        workspaces.push({ workspaceId: row.workspace_id, outcome: "needs_wake", reason: "DevSpace was not connected to the Codespace, so its changes could not be copied back." });
       }
     }
 
@@ -1369,7 +1627,41 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     this.failPending("the Codespace is stopping");
     const latest = this.loadState() ?? state;
-    this.saveState({ ...latest, ...this.accrueUsage(latest, Date.now()), lifecycle: stopped ? "stopped" : latest.lifecycle, hello: null });
+
+    // A stopped Codespace that still holds a workspace's latest files is exactly `needs_wake`:
+    // whatever happened above (a superseded sync-back), no workspace is left marked as held by a
+    // running Codespace.
+    if (stopped) {
+      for (const [index, entry] of workspaces.entries()) {
+        const row = this.ownedRow(entry.workspaceId);
+
+        if (!row || entry.outcome === "edge" || entry.outcome === "gone") {
+          continue;
+        }
+
+        const reason = "Its Codespace stopped while changes were still arriving; they are on the Codespace's disk.";
+
+        const marked = await this.workspaceStub({ organizationId: row.organization_id, workspaceId: row.workspace_id })
+          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: entry.reason ?? reason })
+          .catch(() => null);
+
+        if (marked?.ok && marked.ownership.owner === "needs_wake") {
+          workspaces[index] = { workspaceId: entry.workspaceId, outcome: "needs_wake", reason: entry.reason ?? reason };
+        }
+      }
+    }
+
+    // Only a confirmed stop ends the machine's interval; an unconfirmed one leaves it running.
+    if (stopped) {
+      this.saveState({ ...latest, ...this.accrueUsage(latest, Date.now()), lifecycle: "stopped", hello: null, disconnectedAt: Date.now() });
+
+      if (latest.runningSince !== null) {
+        logMachineEvent({ event: "machine.off", runner: this.ctx.id.toString(), reason: "stopped" });
+      }
+    } else {
+      this.saveState({ ...latest, hello: null, disconnectedAt: Date.now() });
+    }
+
     await this.ctx.storage.deleteAlarm();
 
     logCostEvent({
@@ -1391,6 +1683,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     const result = await this.exclusive(() => this.syncBackAndStop("rpc", input.githubToken));
+    await this.mirror();
 
     return { ok: true, ...result };
   }
@@ -1402,7 +1695,10 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return identity;
     }
 
-    return this.exclusive(() => this.destroyOnce(input));
+    const result = await this.exclusive(() => this.destroyOnce(input));
+    await this.mirror();
+
+    return result;
   }
 
   /**
@@ -1518,7 +1814,41 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       if (this.starting === attempt) {
         this.starting = null;
       }
+
+      await this.mirror();
     }
+  }
+
+  /**
+   * Asks GitHub once for the Codespace's real state and reconciles: a stop or delete DevSpace did
+   * not make is recorded (workspaces it held become `needs_wake`). Never starts anything. For
+   * status views that must be truthful without waking a Codespace.
+   */
+  public async observe(input: StopRpcInput): Promise<RunnerStatus | RpcErrorResult> {
+    const identity = this.checkIdentity(input);
+
+    if ("ok" in identity) {
+      return identity.status === 404 ? this.getRunnerStatus() : identity;
+    }
+
+    await this.exclusive(async () => {
+      const state = this.loadState();
+
+      if (!state?.codespaceName || this.isConnected(state)) {
+        return;
+      }
+
+      const known = await runGitHub(codespacesPort().client(input.githubToken).getCodespace(state.codespaceName));
+
+      if (known.ok && (known.value.state === "Shutdown" || known.value.state === "ShuttingDown")) {
+        await this.noteObservedStop();
+      } else if (!known.ok && known.error.status === 404) {
+        await this.forgetCodespace("The Codespace was deleted outside DevSpace; changes that existed only there are gone.");
+      }
+    });
+    await this.mirror();
+
+    return this.getRunnerStatus();
   }
 
   // -------------------------------------------------------------------------
@@ -1563,7 +1893,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const state = this.loadState();
 
     if (!state || !this.isConnected(state)) {
-      return fail(409, "The runner is not connected.");
+      return fail(409, "DevSpace is not connected to the Codespace.");
     }
 
     // Abuse backstop, not the spend guard (that is the daily hours cap).
@@ -1650,7 +1980,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         replay.outcome = stored;
       } else if (reply.error.code === "not_found") {
         // The runner restarted: the command is gone and is never run again.
-        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: Date.now() - row.started_at, error: "The runner restarted and lost this command." };
+        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: Date.now() - row.started_at, error: "The Codespace's connection to DevSpace restarted and this command's result was lost. Nothing was run twice; run it again if you still need it." };
         replay.outcome = outcome;
         this.ctx.storage.sql.exec("UPDATE runner_execs SET finished_at = ?, outcome = ? WHERE exec_id = ?", Date.now(), JSON.stringify(outcome), input.execId);
       } else {
@@ -1858,6 +2188,18 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return;
     }
 
+    // Booting is not idleness: a Codespace still coming up gets until the boot deadline for its
+    // runner to dial in (its hello arms a fresh idle alarm). One bounded re-arm, never more: a
+    // runner that has not arrived by then is not coming, and the machine is stopped.
+    const bootDeadline = (state.startRequestedAt ?? 0) + BOOT_GRACE_MS;
+
+    if (state.lifecycle === "starting" && !this.isConnected(state) && Date.now() < bootDeadline) {
+      await this.ctx.storage.setAlarm(bootDeadline);
+      logCostEvent({ event: "runner.alarm.skipped", objectId: this.ctx.id.toString(), origin: "alarm", terminalReason: "booting", nextAlarmAt: new Date(bootDeadline).toISOString() });
+
+      return;
+    }
+
     // A command can only be running on a runner that is there.
     if (this.isConnected(state) && this.hasRunningExec()) {
       // Its exec_result is activity and arms a fresh alarm; if the runner died instead,
@@ -1875,6 +2217,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     try {
       const token = await this.tokenForUser(state.userId).catch(() => null);
       await this.exclusive(() => this.syncBackAndStop("alarm", token));
+      await this.mirror();
     } catch (err) {
       logCostEvent({ event: "runner.alarm.failed", objectId: this.ctx.id.toString(), origin: "alarm", error: err instanceof Error ? err.message : String(err) });
     }

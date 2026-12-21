@@ -64,6 +64,12 @@ export type RoutingEvent =
       readonly form?: string;
       readonly isError: boolean;
       readonly elapsedMs: number;
+      /** Who served it: the Edge VFS (Worker or WorkspaceDO) or the Codespace. */
+      readonly servedBy?: "edge" | "codespace" | undefined;
+      /** The (user, repository) runner's id when the workspace is in Codespace mode (see MachineEvent). */
+      readonly runner?: string | undefined;
+      /** True when the reply only said the machine is coming up: nothing ran (counted as waiting). */
+      readonly waitingForMachine?: boolean | undefined;
     }
   | {
       readonly event: "verify.started";
@@ -129,4 +135,23 @@ export function classifyCall(signals: ReadonlyArray<CallSignal>): CallClassifica
   }
 
   return { class: signals.some((signal) => signal.kind === "verify") ? "verify" : "edge" };
+}
+
+/**
+ * Machine lifecycle, from RepoRunnerDO: what `pnpm telemetry:report` needs for machine-on
+ * share. `runner` is the RepoRunnerDO's object id (one per user and repository); tool calls on a
+ * workspace in Codespace mode carry the same id, so the report can line the two up.
+ *
+ * - `machine.on`: DevSpace asked GitHub to create or start the Codespace (billing starts then).
+ * - `machine.runner_connected`: the runner inside it said hello; `elapsedMs` since `machine.on`.
+ * - `machine.off`: DevSpace confirmed a stop or delete, or found the Codespace already stopped
+ *   (`reason: "observed_stopped"`; then `at` is when the runner was last seen, not when it was found).
+ */
+export type MachineEvent =
+  | { readonly event: "machine.on"; readonly runner: string; readonly reason: "created" | "started" | "adopted" }
+  | { readonly event: "machine.runner_connected"; readonly runner: string; readonly elapsedMs: number | null }
+  | { readonly event: "machine.off"; readonly runner: string; readonly reason: "stopped" | "deleted" | "observed_stopped"; readonly at?: string };
+
+export function logMachineEvent(payload: MachineEvent): void {
+  console.log(JSON.stringify({ timestamp: new Date().toISOString(), origin: "rpc", ...payload }));
 }

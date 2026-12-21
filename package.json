@@ -18,6 +18,7 @@
     "qa:dev": "node apps/mcp/qa/dev.ts",
     "qa:browser": "node apps/mcp/qa/qa-browser.ts",
     "qa:mcp": "node apps/mcp/qa/qa-mcp.ts",
+    "qa:api": "node apps/mcp/qa/qa-api.ts",
     "telemetry:report": "node apps/mcp/qa/routing-report.ts"
   },
   "devDependencies": {

@@ -12,6 +12,8 @@ export * from "./redirects.ts";
 
 export * from "./runner-protocol.ts";
 
+export * from "./runner-supervisor.ts";
+
 export * from "./skills/devspace-setup.ts";
 
 export * from "./types.ts";

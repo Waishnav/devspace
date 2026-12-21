@@ -98,12 +98,25 @@ export const HandoffFile = z.object({
 
 export type HandoffFile = z.infer<typeof HandoffFile>;
 
+/** A conservative subset of `git check-ref-format --branch`: no option-like or relative names. */
+const BranchName = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]*$/, "invalid branch name")
+  .refine((value) => !value.includes("..") && !value.endsWith("/") && !value.endsWith(".lock") && !value.includes("//"), "invalid branch name");
+
 export const HandoffInFrame = z.object({
   type: z.literal("handoff_in"),
   id: RequestId,
   workspaceId: WorkspaceId,
   repository: Repository,
   baseSha: Sha,
+  /**
+   * The workspace's working branch (`devspace/<workspace_id>` by default). The worktree is put
+   * on it, tracking `origin/<branch>`, so a `git push` run in the Codespace lands there.
+   */
+  branch: BranchName.optional(),
   files: z
     .array(HandoffFile)
     .max(MAX_HANDOFF_FILES)

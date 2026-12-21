@@ -1,8 +1,10 @@
+import { env } from "cloudflare:workers";
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { encodeRunnerFrame } from "@devspace/core";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { RepoRunnerDO } from "../src/repo-runner-do.ts";
 import {
+  BASE_SHA,
   FakeGitHub,
   FakeRunner,
   runnerStub,
@@ -27,7 +29,7 @@ beforeEach(() => {
 async function startedRunner(userId: string, githubId: number) {
   const user = await seedUser(github, userId, githubId);
   const stub = runnerStub(user.userId, REPO);
-  const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+  const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" });
 
   if (!started.ok) {
     throw new Error(started.error);
@@ -61,7 +63,7 @@ describe("identity before anything destructive, and one lifecycle at a time", ()
     const { user, stub, codespaceName } = await startedRunner("user_id_check", 501);
     const attacker = { userId: "attacker_user", repo: REPO, githubToken: user.appToken };
 
-    const rebuilt = await stub.rebuild({ ...attacker, operationId: "op", ref: "main", force: true });
+    const rebuilt = await stub.rebuild({ ...attacker, operationId: "op", ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json", force: true });
     const destroyed = await stub.destroyCodespace({ ...attacker, force: true });
     const stopped = await stub.stopNow(attacker);
 
@@ -76,7 +78,7 @@ describe("identity before anything destructive, and one lifecycle at a time", ()
   it("never leaves two Codespaces when rebuild races ensureStarted", async () => {
     const user = await seedUser(github, "user_rebuild_race", 502);
     const stub = runnerStub(user.userId, REPO);
-    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" };
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" };
     await stub.ensureStarted(input);
 
     await Promise.all([
@@ -434,5 +436,160 @@ describe("a hello is the runner's statement of what is running", () => {
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(github.codespaces.get(codespaceName)?.codespace.state).toBe("Available");
     expect(await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => state.storage.getAlarm())).not.toBeNull();
+  });
+});
+
+describe("idle alarm while booting", () => {
+  it("never stops a Codespace whose runner has not connected yet inside the boot window, and stops it after", async () => {
+    const user = await seedUser(github, "user_boot", 131);
+    const stub = runnerStub(user.userId, REPO);
+    // A 1-minute idle setting: shorter than a Codespace takes to boot.
+    const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json", idleMinutes: 1 });
+    expect(started.ok && started.status).toBe("starting");
+
+    // The idle deadline passes while it is still booting: it keeps booting.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const name = started.ok ? started.codespaceName : "";
+    expect(github.live(REPO).find((codespace) => codespace.name === name)?.state).toBe("Starting");
+    const rearmed = (await stub.getRunnerStatus()).idleStopAt;
+    expect(rearmed).not.toBeNull();
+
+    // The boot window ends with no runner: then it is stopped, and nothing is re-armed.
+    await runInDurableObject(stub, async (_instance: RepoRunnerDO, state) => {
+      const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM runner_meta WHERE key = 'state'").one();
+      const record = { ...JSON.parse(row.value), startRequestedAt: Date.now() - 11 * 60 * 1000 };
+      state.storage.sql.exec("UPDATE runner_meta SET value = ? WHERE key = 'state'", JSON.stringify(record));
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(github.live(REPO).find((codespace) => codespace.name === name)?.state).toBe("Shutdown");
+    expect((await stub.getRunnerStatus()).idleStopAt).toBeNull();
+  });
+});
+
+describe("storage written by an older version", () => {
+  it("an object whose runner_workspaces table predates claim_id keeps serving, with its rows", async () => {
+    const user = await seedUser(github, "user_old_schema", 141);
+    const stub = runnerStub(user.userId, REPO);
+    await stub.getRunnerStatus();
+    await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => {
+      state.storage.sql.exec("DROP TABLE runner_workspaces");
+      state.storage.sql.exec(
+        "CREATE TABLE runner_workspaces (workspace_id TEXT PRIMARY KEY NOT NULL, organization_id TEXT NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+      );
+      state.storage.sql.exec("INSERT INTO runner_workspaces VALUES ('ws_old', ?, 'owned', 1)", ORG);
+    });
+    await evictDurableObject(stub);
+
+    const status = await stub.getRunnerStatus();
+    expect(status.ownedWorkspaces.map((entry) => entry.workspaceId)).toEqual(["ws_old"]);
+  });
+});
+
+describe("a Codespace nobody can reach", () => {
+  it("is stopped once it has been up without a runner past the window, the caller is told, and retries never move its idle deadline", async () => {
+    const user = await seedUser(github, "user_unreachable", 151);
+    const stub = runnerStub(user.userId, REPO);
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json", idleMinutes: 5 };
+    const first = await stub.ensureStarted(input);
+    const name = first.ok ? first.codespaceName : "";
+    // Up, but its runner never dials in.
+    github.setState(name, "Available");
+
+    const deadlines: Array<number | null> = [];
+
+    for (let retry = 0; retry < 3; retry += 1) {
+      const again = await stub.ensureStarted(input);
+      expect(again.ok && again.status).toBe("starting");
+      deadlines.push((await stub.getRunnerStatus()).idleStopAt);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    expect(new Set(deadlines).size).toBe(1);
+
+    // Past the window: stopped, and the caller hears why.
+    await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => {
+      const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM runner_meta WHERE key = 'state'").one();
+      const record = { ...JSON.parse(row.value), availableSeenAt: Date.now() - 4 * 60 * 1000 };
+      state.storage.sql.exec("UPDATE runner_meta SET value = ? WHERE key = 'state'", JSON.stringify(record));
+    });
+
+    const stuck = await stub.ensureStarted(input);
+    expect(stuck.ok).toBe(false);
+    expect(!stuck.ok && stuck.error).toContain("never connected");
+    expect(github.live(REPO).find((codespace) => codespace.name === name)?.state).toBe("Shutdown");
+  });
+});
+
+describe("a start while GitHub is still stopping the Codespace", () => {
+  it("starts nothing and claims no boot, and the next request once it is Shutdown starts it", async () => {
+    const user = await seedUser(github, "user_stopping", 152);
+    const stub = runnerStub(user.userId, REPO);
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" };
+    const first = await stub.ensureStarted(input);
+    const name = first.ok ? first.codespaceName : "";
+    github.setState(name, "ShuttingDown");
+
+    const during = await stub.ensureStarted(input);
+    expect(during.ok && during.status).toBe("stopping");
+    // Not "starting": the boot deadline and wake messages must not count from a previous boot.
+    expect((await stub.getRunnerStatus()).lifecycle).not.toBe("starting");
+
+    github.setState(name, "Shutdown");
+    const after = await stub.ensureStarted(input);
+    expect(after.ok && after.status).toBe("starting");
+    expect(github.live(REPO).find((codespace) => codespace.name === name)?.state).toBe("Starting");
+  });
+});
+
+describe("a stop that writes cross", () => {
+  it("never reports superseded, and never leaves a workspace marked as held by a stopped Codespace", async () => {
+    const { user, stub, runner, codespaceName } = await startedRunner("user_stop_race", 153);
+    await handIn(user, "ws_stop_race");
+    runner.write("ws_stop_race", "src/a.ts", "before the stop\n");
+
+    // A write arrives mid-stop: the workspace is claimed again while the stop's sync-back is in flight.
+    runner.beforeHandoffOutReply = async () => {
+      await stub.handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId: "ws_stop_race" });
+      runner.write("ws_stop_race", "src/b.ts", "written during the stop\n");
+    };
+
+    const stopped = await stub.stopNow({ userId: user.userId, repo: REPO, githubToken: user.appToken });
+    expect(stopped.ok && stopped.stopped).toBe(true);
+    const outcomes = stopped.ok ? stopped.workspaces.map((entry) => entry.outcome) : [];
+    expect(outcomes).not.toContain("superseded");
+    expect(github.codespaces.get(codespaceName)?.codespace.state).toBe("Shutdown");
+
+    const marker = await workspaceStub(ORG, "ws_stop_race").getOwnership(ORG);
+    expect(marker.ok && marker.ownership.owner).not.toBe("codespace");
+
+    // Whatever side it is on, the write made during the stop is not lost.
+    if (marker.ok && marker.ownership.owner === "edge") {
+      const read = await workspaceStub(ORG, "ws_stop_race").readFile({ organizationId: ORG, path: "src/b.ts" });
+      expect(read.ok && read.content).toContain("written during the stop");
+    } else {
+      expect(runner.read("ws_stop_race", "src/b.ts")).toBe("written during the stop\n");
+    }
+  });
+});
+
+describe("the workspace list after a sync-back", () => {
+  it("shows as many dirty files as the workspace has", async () => {
+    const { user, stub, runner } = await startedRunner("user_dirty_count", 154);
+    await handIn(user, "ws_dirty_count");
+    await env.DB.prepare("INSERT OR IGNORE INTO organization (id, name, slug, created_at) VALUES (?, 'life', 'life', 1)").bind(ORG).run();
+    await env.DB.prepare(
+      "INSERT INTO workspace (id, organization_id, user_id, repo_full_name, base_ref, base_sha, branch_name, status, dirty_files_count, created_at, updated_at) VALUES ('ws_dirty_count', ?, ?, ?, 'main', ?, 'devspace/ws_dirty_count', 'active', 0, 1, 1)",
+    )
+      .bind(ORG, user.userId, REPO, BASE_SHA)
+      .run();
+
+    for (const path of ["one.txt", "two.txt", "src/a.ts"]) {
+      runner.write("ws_dirty_count", path, `changed ${path}\n`);
+    }
+
+    const out = await stub.handoffOut({ organizationId: ORG, workspaceId: "ws_dirty_count" });
+    expect(out.ok && out.ownership).toBe("edge");
+    const row = await env.DB.prepare("SELECT dirty_files_count AS n FROM workspace WHERE id = 'ws_dirty_count'").first<{ n: number }>();
+    expect(row?.n).toBe(3);
   });
 });

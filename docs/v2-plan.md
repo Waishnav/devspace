@@ -154,7 +154,7 @@ Warm Linux for iterating: tests, scripts, codegen (Drizzle, Prisma, TanStack Rou
 - **Why per-user (not shared org):** GitHub owns and bills every Codespace under one GitHub user with that user's repo permissions and `GITHUB_TOKEN`. Sharing one Codespace across teammates would break tenant isolation.
 - **Why pooled per repo (not per task):**
   - Fresh per-task Codespaces pay 1 to 4 minutes of cold checkout + dependency install per task and accumulate stopped disks that burn GitHub's storage quota ($0.07/GB-month even when stopped; 15 GB-months free on GitHub Free, 20 on Pro).
-  - One pooled Codespace per `(user, repo)` keeps `node_modules`, `.turbo`, Cargo target, and package caches warm on disk: warm resume takes 10 to 30 seconds, and compute stops billing the moment the Codespace stops (120 core-hours = 60 hrs/mo free on 2-core; $0.18/hr after).
+  - One pooled Codespace per `(user, repo)` keeps `node_modules`, `.turbo`, Cargo target, and package caches warm on disk: warm resume takes 30 to 45 seconds (measured; about 60 to 75 seconds for a new Codespace), and compute stops billing the moment the Codespace stops (120 core-hours = 60 hrs/mo free on 2-core; $0.18/hr after).
   - A thread waits on the user about 3.5x longer than it runs; pooling lets other threads on the same repo use the box during that wait.
   - Auto-deleting stopped Codespaces after 3 to 7 days (`retention_period_minutes`) drops storage back to $0 once a user moves on from a repo.
 
@@ -309,7 +309,7 @@ Without this, every later PR is verified by ad hoc scripts. Modelled on the GitC
 The bet: agents adapt to an environment when the MCP tells them what it is. PR 11 tests that without changing who decides policy.
 
 - `open_workspace` returns what the workspace can do: where "run a command" lands and where `devspace verify` lands, per the table below.
-- MCP `instructions`: read and plan first, batch edits, and the first machine command wakes a box that bills the user and takes 10 to 30 seconds.
+- MCP `instructions`: read and plan first, batch edits, and the first machine command wakes a box that bills the user and takes about 30 to 45 seconds (60 to 75 for a new one).
 - Two verbs with different meanings: running a command is iterating; `devspace verify` is the clean-room check before a PR.
 
 | Repo has | Run a command | `devspace verify` |

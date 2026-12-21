@@ -44,6 +44,7 @@ import { VERIFY_USAGE } from "./verify-args.ts";
 import { unsupportedGitForm } from "./git-guidance.ts";
 import { runRg } from "./rg-shim.ts";
 import { logCostEvent, toLabel, type CallSignal } from "./telemetry.ts";
+import { describeUnsynced } from "./workspace-rpc.ts";
 import type {
   ApplyHandoffOutRpcInput,
   DestroyWorkspaceOptions,
@@ -56,6 +57,8 @@ import type {
   OwnershipChangeRpcInput,
   OwnershipRpcResult,
   PrepareHandoffInRpcResult,
+  RoutingRpcResult,
+  TakeNoticeRpcInput,
   WorkspaceOwnership,
   DiffRpcResult,
   EditFileRpcInput,
@@ -918,7 +921,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         return {
           stdout: "",
           stderr:
-            "Run `devspace verify [target]`, `devspace verify --cmd \"<command>\"` or `devspace verify --resume <run_id>` as a standalone bash command (not inside a shell pipeline) so CI polling runs outside the Durable Object.\n",
+            "Run `devspace verify [target]`, `devspace verify --cmd \"<command>\"` or `devspace verify --resume <run_id>` as a standalone bash command (not inside a shell pipeline).\n",
           exitCode: 1,
         };
       }
@@ -1782,6 +1785,56 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     return stat && stat.isFile ? this.getComputer().fs.readFile(fullPath, "utf8") : null;
   }
 
+  /**
+   * Keeps the workspace list's dirty-file count (D1) in step after files arrive from the
+   * Codespace, which no MCP call on the edge did. Best-effort: the list is a view.
+   */
+  private async mirrorDirtyCount(meta: WorkspaceMetadata): Promise<void> {
+    try {
+      const { diff } = await this.computeDiffSummary(meta);
+
+      await createDb(this.env.DB)
+        .update(workspace)
+        .set({ dirtyFilesCount: diff.files.length, updatedAt: new Date() })
+        .where(eq(workspace.id, meta.workspaceId));
+    } catch (err) {
+      logCostEvent({ event: "workspace.dirty_count_mirror_failed", objectId: this.ctx.id.toString(), organizationId: meta.organizationId, origin: "rpc", error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  /** Clears the notice the Worker just showed the model, unless a newer one replaced it. */
+  public async takeNotice(input: TakeNoticeRpcInput): Promise<OwnershipRpcResult> {
+    return this.runSerializedMutation(async () => {
+      const auth = this.requireAuthorizedMetadata(input.organizationId);
+
+      if ("ok" in auth) {
+        return auth;
+      }
+
+      const current = this.loadOwnership();
+
+      if (current.notice !== input.notice) {
+        return { ok: true, ownership: current };
+      }
+
+      const ownership: WorkspaceOwnership = { ...current, notice: null };
+      this.persistOwnership(ownership);
+
+      return { ok: true, ownership };
+    });
+  }
+
+  /** One read-only call for the Worker's routing: who holds the files, and the workspace's identity. */
+  public async getRouting(organizationId: string): Promise<RoutingRpcResult> {
+    const auth = this.requireAuthorizedMetadata(organizationId);
+
+    if ("ok" in auth) {
+      return auth;
+    }
+
+    return { ok: true, metadata: auth, ownership: this.loadOwnership() };
+  }
+
   public async getOwnership(organizationId: string): Promise<OwnershipRpcResult> {
     const auth = this.requireAuthorizedMetadata(organizationId);
 
@@ -1838,6 +1891,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         ok: true,
         ownership,
         baseSha: auth.baseSha,
+        branchName: auth.branchName,
         files,
         totalBytes,
         edgeChangedSinceSync: ownership.syncedVersion !== null && ownership.syncedVersion !== ownership.version,
@@ -1856,12 +1910,12 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       const current = this.loadOwnership();
 
       if (current.version !== input.expectedVersion) {
-        return { ok: false, status: 409, error: "Workspace changed during the handoff; prepare it again." };
+        return { ok: false, status: 409, error: "The workspace changed while it was being moved to the Codespace; try again." };
       }
 
       if (input.mode === "fresh" && current.owner !== "edge") {
         // Handing edge files in over a worktree that owns newer changes would lose them.
-        return { ok: false, status: 409, error: `Workspace is owned by "${current.owner}"; resume on the Codespace worktree instead.` };
+        return { ok: false, status: 409, error: `This workspace's files are held by its Codespace (${current.owner}); continue there instead.` };
       }
 
       if (input.mode === "fresh") {
@@ -1901,7 +1955,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       }
 
       this.ensureHandoffSchema();
-      const skipped: HandoffSkippedFile[] = input.skipped.map((file) => ({ path: file.path, reason: file.reason }));
+      const skipped: HandoffSkippedFile[] = input.skipped.map((file) => (file.bytes === undefined ? { path: file.path, reason: file.reason } : { path: file.path, reason: file.reason, bytes: file.bytes }));
       const reported = new Set<string>(input.skipped.map((file) => file.path));
       const accepted: Array<{ readonly path: string; readonly content: string | null }> = [];
       let totalBytes = 0;
@@ -1925,7 +1979,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           if (index >= MAX_HANDOFF_FILES) {
             skipped.push({ path, reason: "too_many_files" });
           } else if (bytes > MAX_WORKSPACE_FILE_BYTES) {
-            skipped.push({ path, reason: "file_too_large" });
+            skipped.push({ path, reason: "file_too_large", bytes });
           } else if (totalBytes + bytes > MAX_HANDOFF_BYTES) {
             skipped.push({ path, reason: "handoff_too_large" });
           } else {
@@ -1990,15 +2044,20 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           syncedAt: new Date().toISOString(),
           syncedVersion: nextVersion,
           claimId: null,
+          unsynced: null,
         });
       } else {
+        const described = describeUnsynced(skipped);
         ownership = this.nextOwnership(afterTouch, {
           owner: "needs_wake",
-          reason: `Partial sync-back: ${skipped.length} change(s) were not carried to the edge.`,
+          reason: `Partial sync-back: ${skipped.length} change(s) could not be carried to the edge: ${described}.`,
+          unsynced: skipped,
+          notice: `[devspace] The Codespace could not sync every change back: ${described}. Those changes exist only in the Codespace, so this workspace is served from it until they can be synced.`,
         });
       }
 
       this.persistOwnership(ownership);
+      await this.mirrorDirtyCount(auth);
 
       logCostEvent({
         event: "workspace.handoff_out.applied",
@@ -2025,11 +2084,17 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       const current = this.loadOwnership();
 
-      if (current.owner === "edge") {
+      // Already needs_wake: keep its reason and notice, which are the more specific ones.
+      if (current.owner === "edge" || current.owner === "needs_wake") {
         return { ok: true, ownership: current };
       }
 
-      const ownership = this.nextOwnership(current, { owner: "needs_wake", reason: input.reason });
+      const ownership = this.nextOwnership(current, {
+        owner: "needs_wake",
+        reason: input.reason,
+        notice: `[devspace] ${input.reason} The Codespace holds the latest files, so this workspace is served from it.`,
+      });
+
       this.persistOwnership(ownership);
 
       return { ok: true, ownership };
@@ -2056,7 +2121,15 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       this.ensureHandoffSchema();
       this.ctx.storage.sql.exec("DELETE FROM devspace_handoff_baselines");
-      const ownership = this.nextOwnership(current, { owner: "edge", reason: input.reason, claimId: null });
+
+      const ownership = this.nextOwnership(current, {
+        owner: "edge",
+        reason: input.reason,
+        claimId: null,
+        unsynced: null,
+        notice: `[devspace] ${input.reason} Last sync from it: ${current.syncedAt ?? "never"}. This workspace continues from the edge copy as of then.`,
+      });
+
       this.persistOwnership(ownership);
 
       return { ok: true, ownership };

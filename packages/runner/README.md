@@ -19,6 +19,19 @@ The output is one self-contained ES module with no runtime dependencies
 beyond Node 22.19+ and `git` 2.42+ (older git ignores `GIT_ATTR_SOURCE`, so
 `.gitattributes` eol rules could normalize the bytes a handoff reports).
 
+## How it gets into a Codespace
+
+GitHub has no exec API, so DevSpace starts the runner from the devcontainer
+lifecycle without changing the user's repository (`apps/mcp/src/runner-bootstrap.ts`):
+the Codespace is created from DevSpace's own branch `devspace-codespace/runner`
+(the default branch plus `.devcontainer/devspace/devcontainer.json`, or the
+repository's own file at that path when it has one). Its `postStartCommand`
+fetches `/runner/start.sh` from the Worker in a login shell, which installs
+Node 22 if the image's is older, installs ripgrep if missing, downloads
+`/runner/devspace-runner.mjs` and starts the runner detached with
+`DEVSPACE_RUNNER_TOKEN=$GITHUB_TOKEN`. The build also writes
+`dist/devspace-runner.bundle.txt`, the same bytes the Worker imports as text.
+
 ## Run
 
 ```sh
