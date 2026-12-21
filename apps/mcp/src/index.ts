@@ -29,6 +29,7 @@ import {
   repoKey,
 } from "./repo-settings.ts";
 import { constantTimeSecretEquals } from "./secrets.ts";
+import { cleanupShadowBranch } from "./shadow-branch.ts";
 import { logCostEvent } from "./telemetry.ts";
 import { buildWorkspaceDoName } from "./workspace-rpc.ts";
 
@@ -644,6 +645,20 @@ app.delete("/api/workspaces/:id", async (c) => {
       origin: "request",
       error: err instanceof Error ? err.message : String(err),
     });
+  }
+
+  if (result.deleted) {
+    // Best-effort and off the response path: the delete has succeeded whatever GitHub says.
+    c.executionCtx.waitUntil(
+      cleanupShadowBranch(c.env, {
+        organizationId: principal.organizationId,
+        workspaceId,
+        repo: result.repo,
+        userId: result.userId,
+        githubToken: principal.githubToken,
+        origin: "request",
+      }),
+    );
   }
 
   return c.json({ deleted: result.deleted });

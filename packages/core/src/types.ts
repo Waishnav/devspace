@@ -27,6 +27,9 @@ export interface RepoSummary {
 
 export interface RepoSetupState {
   readonly hasDevspaceWorkflow: boolean;
+  /** The verify workflow declares a `command` input, so `devspace verify --cmd` can pass one. */
+  readonly supportsVerifyCommand: boolean;
+  readonly hasDevspaceDevcontainer: boolean;
   readonly hasAgentsFile: boolean;
   readonly workflowPaths: ReadonlyArray<string>;
   readonly agentsFiles: ReadonlyArray<string>;
@@ -89,6 +92,8 @@ export interface VerifyRunResult {
   readonly htmlUrl?: string;
   readonly summary: string;
   readonly distilledLog?: string;
+  /** With `--cmd`, the last lines of the command's output when the run passed. */
+  readonly commandOutput?: string;
   readonly elapsedSeconds: number;
 }
 

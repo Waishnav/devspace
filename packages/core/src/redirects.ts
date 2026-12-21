@@ -23,7 +23,7 @@ export function formatHeavyBinaryRedirect(commandName: string, args: ReadonlyArr
   return [
     `[devspace] "${commandName}" cannot run in the Edge VFS (no local node_modules or native runtime).`,
     `Attempted: ${fullCommand}`,
-    `Verify in CI instead: devspace verify [target]`,
+    `Verify in CI instead: devspace verify [target], or devspace verify --cmd "<command>" to run one command there.`,
     `For multi-file edits or inspection, use the read/edit tools or built-in rg/grep/sed/git/gh.`,
   ].join("\n");
 }

@@ -1,32 +1,39 @@
 import {
   MAX_VERIFY_RUNS_PER_ORG_PER_DAY,
-  MAX_VERIFY_WAIT_SECONDS,
   type AuthenticatedPrincipal,
   type BashExecutionOutput,
+  type VerifyRunResult,
 } from "@devspace/core";
 import { createDb, verifyRun } from "@devspace/db";
 import { createGitHubGateway, isPullRequestCreate, unsupportedGhForm } from "@devspace/github";
 import { and, count, eq, gte } from "drizzle-orm";
 import { Effect } from "effect";
 import type { WorkerEnv } from "./env.ts";
+import { getRepoSettings } from "./repo-settings.ts";
+import { shadowRefFor } from "./shadow-branch.ts";
+import { VERIFY_USAGE, parseVerifyArgs, verifyCommandRefusal } from "./verify-args.ts";
 import { logCostEvent, logRoutingEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 
-const SHELL_OPERATOR_PATTERN = /[|&;<>`\n]|\$\(/;
+const SHELL_OPERATORS = new Set(["|", "&", ";", "<", ">", "\n"]);
 
 /**
  * Tokenizes a simple standalone command (supporting single/double quotes and backslash escapes).
- * Returns null if the command uses shell pipelines, chaining, redirects, or subshells.
+ * Returns null if the command uses shell pipelines, chaining, redirects, or substitutions: those
+ * belong to the VFS shell. Operators inside quotes are literal text, as in a real shell, so
+ * `devspace verify --cmd "npm ci && npm test"` stays standalone. Command substitution (`$(...)`,
+ * backticks) still expands inside double quotes in a real shell, so it is refused there too.
  */
 export function parseStandaloneCommand(command: string): ReadonlyArray<string> | null {
   const trimmed = command.trim();
 
-  if (trimmed.length === 0 || SHELL_OPERATOR_PATTERN.test(trimmed)) {
+  if (trimmed.length === 0) {
     return null;
   }
 
   const tokens: string[] = [];
   let current = "";
+  let inToken = false;
   let quote: "'" | '"' | null = null;
   let escaping = false;
 
@@ -39,8 +46,13 @@ export function parseStandaloneCommand(command: string): ReadonlyArray<string> |
       continue;
     }
 
+    if (quote !== "'" && (ch === "`" || (ch === "$" && trimmed[index + 1] === "("))) {
+      return null;
+    }
+
     if (ch === "\\" && quote !== "'") {
       escaping = true;
+      inToken = true;
       continue;
     }
 
@@ -54,28 +66,35 @@ export function parseStandaloneCommand(command: string): ReadonlyArray<string> |
       continue;
     }
 
+    if (SHELL_OPERATORS.has(ch)) {
+      return null;
+    }
+
     if (ch === "'" || ch === '"') {
       quote = ch;
+      inToken = true;
       continue;
     }
 
     if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (inToken) {
         tokens.push(current);
         current = "";
+        inToken = false;
       }
 
       continue;
     }
 
     current += ch;
+    inToken = true;
   }
 
   if (quote !== null || escaping) {
     return null;
   }
 
-  if (current.length > 0) {
+  if (inToken) {
     tokens.push(current);
   }
 
@@ -234,11 +253,7 @@ async function executeWorkerCommand(
   }
 
   if (subcommand !== "verify") {
-    return {
-      stdout: "",
-      stderr: "Usage: devspace status | devspace verify [target] [--wait 20] | devspace verify --resume <run_id>\n",
-      exitCode: 1,
-    };
+    return { stdout: "", stderr: `${VERIFY_USAGE}\n`, exitCode: 1 };
   }
 
   onSignal({ kind: "verify" });
@@ -251,6 +266,12 @@ async function executeWorkerCommand(
     };
   }
 
+  const parsedArgs = parseVerifyArgs(args.slice(1));
+
+  if (parsedArgs.kind === "invalid") {
+    return { stdout: "", stderr: `${parsedArgs.message}\n`, exitCode: 1 };
+  }
+
   if (!params.principal.githubToken) {
     return {
       stdout: "",
@@ -260,100 +281,139 @@ async function executeWorkerCommand(
   }
 
   const gateway = createGitHubGateway(params.principal.githubToken);
-  const resumeIdx = args.indexOf("--resume");
-  const waitIdx = args.indexOf("--wait");
-  const waitSeconds = waitIdx !== -1 ? Number(args[waitIdx + 1] ?? "20") : 20;
-  const boundedWait = Number.isFinite(waitSeconds) ? Math.max(0, Math.min(MAX_VERIFY_WAIT_SECONDS, waitSeconds)) : 20;
 
-  if (resumeIdx !== -1) {
-    const runId = args[resumeIdx + 1] ?? "";
+  if (parsedArgs.kind === "resume") {
+    return resumeVerify(params, gateway, parsedArgs.runId, parsedArgs.waitSeconds);
+  }
 
-    if (runId.length === 0) {
-      return { stdout: "", stderr: "Usage: devspace verify --resume <run_id>\n", exitCode: 1 };
-    }
+  return runVerify(params, gateway, parsedArgs);
+}
 
-    const metaRes = await params.stub.getMetadata(params.principal.organizationId);
+type Gateway = ReturnType<typeof createGitHubGateway>;
 
-    if (!metaRes.ok) {
-      return { stdout: "", stderr: `${metaRes.error}\n`, exitCode: 1 };
-    }
+function formatRun(run: VerifyRunResult, header: string, command?: string): BashExecutionOutput {
+  const lines = [header, run.summary, run.htmlUrl ? `url: ${run.htmlUrl}` : ""];
 
-    const startedAt = Date.now();
-    const polled = await Effect.runPromiseExit(gateway.pollVerifyRun(metaRes.metadata.repo, runId, boundedWait));
+  if (run.distilledLog) {
+    lines.push(`\n${run.distilledLog}`);
+  }
 
-    if (polled._tag === "Failure") {
-      return { stdout: "", stderr: `devspace verify --resume failed: ${String(polled.cause)}\n`, exitCode: 1 };
-    }
+  if (run.commandOutput) {
+    lines.push(`\n--- last lines of ${command === undefined ? "the command" : `\`${command}\``} ---\n${run.commandOutput}`);
+  }
 
-    const run = polled.value;
+  return {
+    stdout: `${lines.filter((line) => line.length > 0).join("\n")}\n`,
+    stderr: "",
+    exitCode: run.status === "failed" || run.status === "cancelled" ? 1 : 0,
+  };
+}
 
+async function resumeVerify(
+  params: WorkerCommandParams,
+  gateway: Gateway,
+  runId: string,
+  waitSeconds: number,
+): Promise<BashExecutionOutput> {
+  const metaRes = await params.stub.getMetadata(params.principal.organizationId);
+
+  if (!metaRes.ok) {
+    return { stdout: "", stderr: `${metaRes.error}\n`, exitCode: 1 };
+  }
+
+  const startedAt = Date.now();
+  const polled = await Effect.runPromiseExit(gateway.pollVerifyRun(metaRes.metadata.repo, runId, waitSeconds));
+
+  const finished = (status: string) =>
     logRoutingEvent({
       event: "verify.finished",
       organizationId: params.principal.organizationId,
       workspaceId: params.workspaceId,
-      status: run.status,
+      status,
       resumed: true,
       elapsedMs: Date.now() - startedAt,
     });
 
-    try {
-      const db = createDb(params.env.DB);
+  if (polled._tag === "Failure") {
+    finished("resume_failed");
 
-      await db
-        .update(verifyRun)
-        .set({
-          status: run.status,
-          htmlUrl: run.htmlUrl ?? null,
-          summary: run.summary,
-          distilledLog: run.distilledLog ?? null,
-          updatedAt: new Date(),
-        })
-        .where(eq(verifyRun.githubRunId, run.runId));
-    } catch (err) {
-      logCostEvent({
-        event: "verify.resume.d1_update_failed",
-        operationId: params.operationId,
-        organizationId: params.principal.organizationId,
-        origin: "mcp",
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    return { stdout: "", stderr: `devspace verify --resume failed: ${String(polled.cause)}\n`, exitCode: 1 };
+  }
 
+  const run = polled.value;
+
+  // A run id from another workspace or repository is GitHub-valid but not this workspace's result.
+  if (run.shadowRef.length > 0 && run.shadowRef !== shadowRefFor(metaRes.metadata.workspaceId)) {
+    finished("resume_foreign_run");
+
+    return {
+      stdout: "",
+      stderr: `Run ${runId} is not a devspace verify run of workspace ${metaRes.metadata.workspaceId}.\n`,
+      exitCode: 1,
+    };
+  }
+
+  finished(run.status);
+  await updateVerifyRun(params, run);
+
+  logCostEvent({
+    event: "verify.resume.complete",
+    operationId: params.operationId,
+    organizationId: params.principal.organizationId,
+    origin: "mcp",
+    elapsedMs: Date.now() - startedAt,
+    terminalReason: run.status,
+  });
+
+  return formatRun(run, `verify: ${run.status} (run ${run.runId}, ${run.elapsedSeconds}s)`);
+}
+
+async function updateVerifyRun(params: WorkerCommandParams, run: VerifyRunResult, id?: string): Promise<void> {
+  try {
+    const db = createDb(params.env.DB);
+
+    const values = {
+      status: run.status,
+      githubRunId: run.runId === "pending" ? null : run.runId,
+      htmlUrl: run.htmlUrl ?? null,
+      summary: run.summary,
+      distilledLog: run.distilledLog ?? null,
+      updatedAt: new Date(),
+    };
+
+    await (id === undefined
+      ? db
+          .update(verifyRun)
+          .set(values)
+          .where(and(eq(verifyRun.githubRunId, run.runId), eq(verifyRun.organizationId, params.principal.organizationId)))
+      : db.update(verifyRun).set(values).where(eq(verifyRun.id, id)));
+  } catch (err) {
     logCostEvent({
-      event: "verify.resume.complete",
+      event: "verify.d1_update_failed",
       operationId: params.operationId,
       organizationId: params.principal.organizationId,
       origin: "mcp",
-      elapsedMs: Date.now() - startedAt,
-      terminalReason: run.status,
+      error: err instanceof Error ? err.message : String(err),
     });
-
-    const lines = [
-      `verify: ${run.status} (run ${run.runId}, ${run.elapsedSeconds}s)`,
-      run.summary,
-      run.htmlUrl ? `url: ${run.htmlUrl}` : "",
-      run.distilledLog ? `\n${run.distilledLog}` : "",
-    ].filter((line) => line.length > 0);
-
-    return { stdout: `${lines.join("\n")}\n`, stderr: "", exitCode: run.status === "failed" ? 1 : 0 };
   }
+}
 
-  const quotaError = await checkVerifyDailyQuota(params.env, params.principal.organizationId);
-
-  if (quotaError) {
-    return { stdout: "", stderr: `${quotaError}\n`, exitCode: 1 };
-  }
-
-  const payloadRes = await params.stub.getVerifyPayload(params.principal.organizationId);
-
-  if (!payloadRes.ok) {
-    return { stdout: "", stderr: `${payloadRes.error}\n`, exitCode: 1 };
-  }
-
+async function runVerify(
+  params: WorkerCommandParams,
+  gateway: Gateway,
+  request: { readonly target: string; readonly command?: string; readonly waitSeconds: number },
+): Promise<BashExecutionOutput> {
   const startedAt = Date.now();
-  const { metadata, diff, dirtyFiles } = payloadRes;
-  const targetArg = args[1] && !args[1].startsWith("-") ? args[1] : "all";
-  const shadowRef = `devspace/${metadata.workspaceId}`;
+  // The telemetry and history label; with --cmd the workflow's own target input stays "all".
+  const label = request.command === undefined ? request.target : "--cmd";
+
+  logRoutingEvent({
+    event: "verify.started",
+    organizationId: params.principal.organizationId,
+    workspaceId: params.workspaceId,
+    // A target name such as `typecheck`; anything else the model typed becomes a placeholder.
+    target: toLabel(label),
+  });
 
   const finished = (status: string) =>
     logRoutingEvent({
@@ -365,18 +425,36 @@ async function executeWorkerCommand(
       elapsedMs: Date.now() - startedAt,
     });
 
-  logRoutingEvent({
-    event: "verify.started",
-    organizationId: params.principal.organizationId,
-    workspaceId: params.workspaceId,
-    // A target name such as `typecheck`; anything else the model typed becomes a placeholder.
-    target: toLabel(targetArg),
-  });
-  const currentFilesMap = new Map<string, string>();
+  const refuse = (status: string, message: string): BashExecutionOutput => {
+    finished(status);
 
-  for (const file of dirtyFiles) {
-    currentFilesMap.set(file.path, file.content);
+    return { stdout: "", stderr: `${message}\n`, exitCode: 1 };
+  };
+
+  const quotaError = await checkVerifyDailyQuota(params.env, params.principal.organizationId);
+
+  if (quotaError) {
+    return refuse("quota_exceeded", quotaError);
   }
+
+  const payloadRes = await params.stub.getVerifyPayload(params.principal.organizationId);
+
+  if (!payloadRes.ok) {
+    return refuse("payload_failed", payloadRes.error);
+  }
+
+  const { metadata, diff, dirtyFiles } = payloadRes;
+
+  if (request.command !== undefined) {
+    const settings = await getRepoSettings(createDb(params.env.DB), params.principal.organizationId, metadata.repo);
+    const refusal = verifyCommandRefusal(metadata.setupState, settings.allowVerifyCommand, metadata.repo);
+
+    if (refusal) {
+      return refuse("command_refused", refusal);
+    }
+  }
+
+  const shadowRef = shadowRefFor(metadata.workspaceId);
 
   const pushResult = await Effect.runPromiseExit(
     gateway.pushChangesToRef({
@@ -384,63 +462,34 @@ async function executeWorkerCommand(
       baseSha: metadata.baseSha,
       targetRef: shadowRef,
       changes: diff.files,
-      currentFiles: currentFilesMap,
-      commitMessage: `devspace verify (${targetArg})`,
+      currentFiles: new Map(dirtyFiles.map((file) => [file.path, file.content])),
+      commitMessage: `devspace verify (${label})`,
       force: true,
     }),
   );
 
   if (pushResult._tag === "Failure") {
-    finished("push_failed");
-
-    return {
-      stdout: "",
-      stderr: `Failed to push shadow ref ${shadowRef}: ${String(pushResult.cause)}\n`,
-      exitCode: 1,
-    };
+    return refuse("push_failed", `Failed to push shadow ref ${shadowRef}: ${String(pushResult.cause)}`);
   }
 
-  const verifyResult = await Effect.runPromiseExit(
-    gateway.verifyShadowRef({
-      repo: metadata.repo,
-      shadowRef,
-      commitSha: pushResult.value.commitSha,
-      target: targetArg,
-      hasDevspaceWorkflow: metadata.setupState.hasDevspaceWorkflow,
-      waitSeconds: boundedWait,
-    }),
-  );
-
-  if (verifyResult._tag === "Failure") {
-    finished("dispatch_failed");
-
-    return {
-      stdout: "",
-      stderr: `devspace verify dispatch failed: ${String(verifyResult.cause)}\n`,
-      exitCode: 1,
-    };
-  }
-
-  const run = verifyResult.value;
-  const now = new Date();
-  finished(run.status);
+  // Recorded before dispatch: the row counts toward the quota and tells shadow-branch cleanup
+  // that this commit is verify's, even if the dispatch then fails.
+  const verifyRunId = `vr_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const commitSha = pushResult.value.commitSha;
 
   try {
-    const db = createDb(params.env.DB);
+    const now = new Date();
 
-    await db.insert(verifyRun).values({
-      id: `vr_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+    await createDb(params.env.DB).insert(verifyRun).values({
+      id: verifyRunId,
       workspaceId: metadata.workspaceId,
       organizationId: params.principal.organizationId,
       repoFullName: metadata.repo,
-      shadowRef: run.shadowRef,
-      commitSha: run.commitSha,
-      target: run.target,
-      githubRunId: run.runId === "pending" ? null : run.runId,
-      status: run.status,
-      htmlUrl: run.htmlUrl ?? null,
-      summary: run.summary,
-      distilledLog: run.distilledLog ?? null,
+      shadowRef,
+      commitSha,
+      target: label,
+      githubRunId: null,
+      status: "queued",
       createdAt: now,
       updatedAt: now,
     });
@@ -454,6 +503,39 @@ async function executeWorkerCommand(
     });
   }
 
+  const verifyResult = await Effect.runPromiseExit(
+    gateway.verifyShadowRef({
+      repo: metadata.repo,
+      shadowRef,
+      commitSha,
+      target: request.target,
+      command: request.command,
+      hasDevspaceWorkflow: metadata.setupState.hasDevspaceWorkflow,
+      waitSeconds: request.waitSeconds,
+    }),
+  );
+
+  if (verifyResult._tag === "Failure") {
+    const message = `devspace verify dispatch failed: ${String(verifyResult.cause)}`;
+
+    await updateVerifyRun(params, {
+      runId: "pending",
+      status: "failed",
+      shadowRef,
+      commitSha,
+      workflowName: "none",
+      target: label,
+      summary: message.slice(0, 1000),
+      elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
+    }, verifyRunId);
+
+    return refuse("dispatch_failed", message);
+  }
+
+  const run = verifyResult.value;
+  finished(run.status);
+  await updateVerifyRun(params, run, verifyRunId);
+
   logCostEvent({
     event: "verify.complete",
     operationId: params.operationId,
@@ -464,12 +546,9 @@ async function executeWorkerCommand(
     terminalReason: run.status,
   });
 
-  const lines = [
-    `verify: ${run.status} | ref=${run.shadowRef} | sha=${run.commitSha.slice(0, 8)} | run=${run.runId}`,
-    run.summary,
-    run.htmlUrl ? `url: ${run.htmlUrl}` : "",
-    run.distilledLog ? `\n${run.distilledLog}` : "",
-  ].filter((line) => line.length > 0);
-
-  return { stdout: `${lines.join("\n")}\n`, stderr: "", exitCode: run.status === "failed" ? 1 : 0 };
+  return formatRun(
+    run,
+    `verify: ${run.status} | ref=${shadowRef} | sha=${commitSha.slice(0, 8)} | run=${run.runId}`,
+    request.command,
+  );
 }

@@ -474,6 +474,9 @@ importers:
       octokit:
         specifier: 'catalog:'
         version: 5.0.7
+      zod:
+        specifier: 'catalog:'
+        version: 4.4.3
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

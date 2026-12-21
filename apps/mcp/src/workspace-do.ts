@@ -18,6 +18,7 @@ import {
   MAX_VERIFY_DIRTY_FILES,
   MAX_WORKSPACE_DB_BYTES,
   MAX_WORKSPACE_FILE_BYTES,
+  DEVSPACE_VERIFY_WORKFLOW_PATH,
   VIRTUAL_SETUP_SKILL_PATH,
   applyEdits,
   computeDirtyWorkspaceDiff,
@@ -35,6 +36,8 @@ import { eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { Bash, defineCommand, type Command, type IFileSystem } from "just-bash";
 import type { WorkerEnv } from "./env.ts";
+import { cleanupShadowBranch } from "./shadow-branch.ts";
+import { VERIFY_USAGE } from "./verify-args.ts";
 import { unsupportedGitForm } from "./git-guidance.ts";
 import { runRg } from "./rg-shim.ts";
 import { logCostEvent, toLabel, type CallSignal } from "./telemetry.ts";
@@ -582,6 +585,12 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     return names.sort();
   }
 
+  private async readVerifyWorkflow(): Promise<string | null> {
+    const fullPath = `${WORKSPACE_DIR}/${DEVSPACE_VERIFY_WORKFLOW_PATH}`;
+
+    return (await this.fsExists(fullPath)) ? this.getComputer().fs.readFile(fullPath, "utf8") : null;
+  }
+
   private async readAgentsFile(): Promise<string | null> {
     for (const candidate of ["AGENTS.md", "CLAUDE.md"]) {
       const fullPath = `${WORKSPACE_DIR}/${candidate}`;
@@ -889,14 +898,14 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         return {
           stdout: "",
           stderr:
-            "Run `devspace verify [target]` or `devspace verify --resume <run_id>` as a standalone bash command (not inside a shell pipeline) so CI polling runs outside the Durable Object.\n",
+            "Run `devspace verify [target]`, `devspace verify --cmd \"<command>\"` or `devspace verify --resume <run_id>` as a standalone bash command (not inside a shell pipeline) so CI polling runs outside the Durable Object.\n",
           exitCode: 1,
         };
       }
 
       return {
         stdout: "",
-        stderr: "Usage: devspace status | devspace verify [target] [--wait 20] | devspace verify --resume <run_id>\n",
+        stderr: `${VERIFY_USAGE}\n`,
         exitCode: 1,
       };
     });
@@ -989,6 +998,8 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       updatedAt: nowIso,
       setupState: {
         hasDevspaceWorkflow: false,
+        supportsVerifyCommand: false,
+        hasDevspaceDevcontainer: false,
         hasAgentsFile: false,
         workflowPaths: [],
         agentsFiles: [],
@@ -1078,7 +1089,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       expiresAt: new Date(expiresAtMs).toISOString(),
       createdAt: nowIso,
       updatedAt: new Date().toISOString(),
-      setupState: detectRepoSetupState(relativePaths),
+      setupState: detectRepoSetupState(relativePaths, await this.readVerifyWorkflow()),
     };
 
     this.persistMetadata(finalMeta);
@@ -1225,7 +1236,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       expiresAt: new Date(expiresAtMs).toISOString(),
       createdAt: nowIso,
       updatedAt: nowIso,
-      setupState: detectRepoSetupState(relativePaths),
+      setupState: detectRepoSetupState(relativePaths, await this.readVerifyWorkflow()),
     };
 
     this.persistMetadata(finalMeta);
@@ -1587,7 +1598,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       terminalReason: "explicit_destroy",
     });
 
-    return { ok: true, deleted: true };
+    return { ok: true, deleted: true, repo: meta.repo, userId: meta.userId };
   }
 
   public override async alarm(): Promise<void> {
@@ -1642,6 +1653,15 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       origin: "alarm",
       databaseSize: dbBytes,
       terminalReason: "idle_ttl_expired",
+    });
+
+    // After the wipe, so a slow or failing GitHub call can never keep the storage alive.
+    await cleanupShadowBranch(this.env, {
+      organizationId: meta.organizationId,
+      workspaceId: meta.workspaceId,
+      repo: meta.repo,
+      userId: meta.userId,
+      origin: "alarm",
     });
   }
 }

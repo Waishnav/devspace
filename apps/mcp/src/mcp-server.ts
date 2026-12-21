@@ -523,7 +523,7 @@ export function createDevSpaceMcpServer(
     {
       title: "Run VFS Shell Command",
       description:
-        "Run shell commands in the Edge VFS isolate (supports rg, nl, grep, sed, head, tail, cat, ls, git, gh, and `devspace verify [target]`). Heavy local runtimes (pnpm, tsc, vitest, cargo, pytest) redirect to `devspace verify`.",
+        "Run shell commands in the Edge VFS isolate (supports rg, nl, grep, sed, head, tail, cat, ls, git, gh, and `devspace verify [target]`, `devspace verify --cmd \"<command>\"` to run one command in GitHub Actions, `devspace verify --resume <run_id>`). Heavy local runtimes (pnpm, tsc, vitest, cargo, pytest) redirect to `devspace verify`.",
       inputSchema: {
         workspace_id: z.string().min(1),
         command: z.string().min(1),
