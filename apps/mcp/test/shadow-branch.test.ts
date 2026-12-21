@@ -12,7 +12,7 @@ const ORG = "org_local_dev";
 const USER = "user_local_dev";
 const REPO = "acme/app";
 const BASE_SHA = "1".repeat(40);
-const RUN_ID = 4242;
+const FIRST_RUN_ID = 4242;
 const db = createDb(env.DB);
 let seq = 0;
 
@@ -76,11 +76,14 @@ async function openWorkspace() {
 type Failure = "none" | "server_error" | "network";
 
 /**
- * A fake GitHub repository: a ref store plus the Git Data, dispatch and run endpoints verify uses.
- * `deleteFailure` makes every ref deletion fail that way.
+ * A fake GitHub repository: a ref store plus the Git Data, dispatch and run endpoints verify uses,
+ * answering ref writes with GitHub's own 422s. `deleteFailure` makes every ref deletion fail that
+ * way; `maxDelayMs` delays each answer a random few milliseconds so concurrent calls interleave.
  */
-function installFakeGitHub(deleteFailure: Failure = "none") {
+function installFakeGitHub(deleteFailure: Failure = "none", maxDelayMs = 0) {
   const refs = new Map<string, string>();
+  const commits = new Set<string>();
+  const dispatched: number[] = [];
   let nextSha = 0;
   const realFetch = globalThis.fetch;
   const newSha = () => (nextSha++).toString(16).padStart(40, "f");
@@ -96,6 +99,7 @@ function installFakeGitHub(deleteFailure: Failure = "none") {
       return realFetch(input, init);
     }
 
+    await new Promise((resolve) => setTimeout(resolve, Math.floor(Math.random() * maxDelayMs)));
     const path = decodeURIComponent(url.pathname.replace(`/repos/${REPO}`, ""));
     const refPath = /^\/git\/refs\/heads\/(.+)$/.exec(path)?.[1];
 
@@ -103,8 +107,15 @@ function installFakeGitHub(deleteFailure: Failure = "none") {
       return json(JSON.stringify({ sha: path.slice(13), tree: { sha: "tree0" } }));
     }
 
-    if (request.method === "POST" && (path === "/git/blobs" || path === "/git/trees" || path === "/git/commits")) {
+    if (request.method === "POST" && (path === "/git/blobs" || path === "/git/trees")) {
       return json(JSON.stringify({ sha: newSha() }), 201);
+    }
+
+    if (request.method === "POST" && path === "/git/commits") {
+      const sha = newSha();
+      commits.add(sha);
+
+      return json(JSON.stringify({ sha }), 201);
     }
 
     if (request.method === "PATCH" && refPath) {
@@ -121,7 +132,13 @@ function installFakeGitHub(deleteFailure: Failure = "none") {
     if (request.method === "POST" && path === "/git/refs") {
       // SAFETY: the client sends { ref, sha } as JSON.
       const body = JSON.parse(await request.text()) as { readonly ref: string; readonly sha: string };
-      refs.set(body.ref.replace(/^refs\/heads\//, ""), body.sha);
+      const branch = body.ref.replace(/^refs\/heads\//, "");
+
+      if (refs.has(branch)) {
+        return json(JSON.stringify({ message: "Reference already exists" }), 422);
+      }
+
+      refs.set(branch, body.sha);
 
       return json(JSON.stringify({}), 201);
     }
@@ -139,12 +156,17 @@ function installFakeGitHub(deleteFailure: Failure = "none") {
     }
 
     if (request.method === "POST" && path === "/actions/workflows/devspace-verify.yml/dispatches") {
-      return json(JSON.stringify({ workflow_run_id: RUN_ID }));
+      const runId = FIRST_RUN_ID + dispatched.length;
+      dispatched.push(runId);
+
+      return json(JSON.stringify({ workflow_run_id: runId }));
     }
 
-    if (path === `/actions/runs/${RUN_ID}`) {
+    const runId = Number(/^\/actions\/runs\/(\d+)$/.exec(path)?.[1]);
+
+    if (dispatched.includes(runId)) {
       return json(
-        JSON.stringify({ id: RUN_ID, status: "queued", conclusion: null, head_branch: "x", head_sha: "x", html_url: "https://x" }),
+        JSON.stringify({ id: runId, status: "queued", conclusion: null, head_branch: "x", head_sha: "x", html_url: "https://x" }),
       );
     }
 
@@ -153,6 +175,8 @@ function installFakeGitHub(deleteFailure: Failure = "none") {
 
   return {
     refs,
+    commits,
+    dispatched,
     /** An agent's `git push` of new work to a branch. */
     agentPush: (branch: string) => {
       const sha = newSha();
@@ -236,6 +260,46 @@ describe("verify's shadow branch and the workspace's working branch", () => {
         expect(github.refs.get(working)).toBe(agentHead);
       }),
       { numRuns: 25 },
+    );
+  });
+
+  it("concurrent verifies of one workspace each dispatch their own run, and the shadow ref ends at a pushed commit", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 2, max: 5 }), fc.boolean(), async (count, existing) => {
+        restore?.();
+        const github = installFakeGitHub("none", 15);
+        restore = github.restore;
+        const { workspaceId, stub } = await openWorkspace();
+        const shadow = verifyShadowRefFor(workspaceId);
+
+        // A verify that already ran leaves the shadow ref behind; a first verify finds none.
+        if (existing) {
+          github.refs.set(shadow, "e".repeat(40));
+        }
+
+        const outputs = await Promise.all(
+          Array.from({ length: count }, (_, i) =>
+            tryExecuteWorkerCommand({
+              env: { ...env, MAX_VERIFY_RUNS_PER_ORG_PER_DAY: "1000000" },
+              principal,
+              workspaceId,
+              stub,
+              command: "devspace verify --wait 0",
+              operationId: `op_${workspaceId}_${i}`,
+            }),
+          ),
+        );
+
+        const runIds = outputs.map((output) => /\| run=(\d+)/.exec(output?.stdout ?? "")?.[1]);
+
+        for (const [i, output] of outputs.entries()) {
+          expect(runIds[i], `verify ${i}: ${output?.stderr}`).toBeDefined();
+        }
+
+        expect(new Set(runIds).size).toBe(count);
+        expect(github.commits.has(github.refs.get(shadow) ?? "")).toBe(true);
+      }),
+      { numRuns: 20 },
     );
   });
 

@@ -19,7 +19,6 @@ import {
   MAX_WORKSPACE_DB_BYTES,
   MAX_WORKSPACE_FILE_BYTES,
   DEVSPACE_VERIFY_WORKFLOW_PATH,
-  VERIFY_SHADOW_REF_PREFIX,
   VIRTUAL_SETUP_SKILL_PATH,
   applyEdits,
   computeDirtyWorkspaceDiff,
@@ -37,6 +36,7 @@ import { eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { Bash, defineCommand, type Command, type IFileSystem } from "just-bash";
 import type { WorkerEnv } from "./env.ts";
+import { planGitPush } from "./git-push.ts";
 import { cleanupShadowBranch } from "./shadow-branch.ts";
 import { VERIFY_USAGE } from "./verify-args.ts";
 import { unsupportedGitForm } from "./git-guidance.ts";
@@ -735,28 +735,24 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           const currentBranch =
             (await computer.git.currentBranch({ dir: WORKSPACE_DIR })) ?? meta.branchName;
 
-          // devspace verify force-pushes there; work pushed under it would be overwritten.
-          if (currentBranch.startsWith(VERIFY_SHADOW_REF_PREFIX)) {
-            return {
-              stdout: "",
-              stderr: `git push refused: branches under ${VERIFY_SHADOW_REF_PREFIX} are reserved for devspace verify. Switch to another branch.\n`,
-              exitCode: 1,
-            };
-          }
+          // Push exactly what was asked, or refuse: never substitute the current branch for a refspec.
+          const plan = planGitPush(args.slice(1), currentBranch);
 
-          const force = args.includes("--force") || args.includes("-f");
+          if (!plan.ok) {
+            return { stdout: "", stderr: `${plan.message}\n`, exitCode: 1 };
+          }
 
           await computer.git.push({
             dir: WORKSPACE_DIR,
             remote: "origin",
-            ref: currentBranch,
-            remoteRef: currentBranch,
-            force,
+            ref: plan.localRef,
+            remoteRef: plan.remoteRef,
+            force: plan.force,
             onAuth: () => ({ username: "x-access-token", password: githubToken }),
           });
 
           return {
-            stdout: `Pushed branch ${currentBranch} to origin/${currentBranch}\n`,
+            stdout: `Pushed branch ${plan.localRef} to origin/${plan.remoteRef}\n`,
             stderr: "",
             exitCode: 0,
           };

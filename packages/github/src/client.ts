@@ -13,7 +13,7 @@ import {
   type VerifyRunResult,
 } from "@devspace/core";
 import { Effect } from "effect";
-import { Octokit } from "octokit";
+import { Octokit, RequestError } from "octokit";
 import { runGhRpcCommand } from "./gh-rpc.ts";
 import { createVerifyOperations, type PollOptions, type ShadowRefCleanup, type VerifyClock } from "./verify.ts";
 import type {
@@ -98,6 +98,57 @@ function toGitHubError(operation: string, cause: Error | string): GitHubApiError
   return new GitHubApiError({ operation, message });
 }
 
+/** GitHub's 422 messages for a ref write that raced another writer. */
+function refWriteConflict(err: Error | string): "missing" | "exists" | null {
+  if (!(err instanceof RequestError) || err.status !== 422) {
+    return null;
+  }
+
+  if (/reference does not exist/i.test(err.message)) {
+    return "missing";
+  }
+
+  return /reference already exists/i.test(err.message) ? "exists" : null;
+}
+
+/**
+ * Points a branch at `sha`, creating it when it does not exist. Concurrent writers race between
+ * "update says missing" and "create says exists"; each answer means the other call applies, so the
+ * write retries that way a bounded number of times. Any other error surfaces as itself.
+ */
+async function setBranchWith(
+  octokit: Octokit,
+  repo: { readonly owner: string; readonly name: string },
+  branch: string,
+  sha: string,
+  force: boolean,
+): Promise<void> {
+  const update = () => octokit.rest.git.updateRef({ owner: repo.owner, repo: repo.name, ref: `heads/${branch}`, sha, force });
+  const create = () => octokit.rest.git.createRef({ owner: repo.owner, repo: repo.name, ref: `refs/heads/${branch}`, sha });
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await update();
+
+      return;
+    } catch (err) {
+      if (refWriteConflict(err instanceof Error ? err : String(err)) !== "missing" || attempt >= 2) {
+        throw err;
+      }
+    }
+
+    try {
+      await create();
+
+      return;
+    } catch (err) {
+      if (refWriteConflict(err instanceof Error ? err : String(err)) !== "exists" || attempt >= 2) {
+        throw err;
+      }
+    }
+  }
+}
+
 /**
  * An Octokit client that is safe inside a Workers request. The throttling plugin queues every
  * request through module-level Bottleneck limiters shared across the isolate, so one request's
@@ -111,6 +162,13 @@ export function createWorkerOctokit(token: string): Octokit {
 export function createGitHubGateway(token: string, options: { readonly clock?: VerifyClock } = {}): GitHubGateway {
   const octokit = createWorkerOctokit(token);
   const verify = createVerifyOperations(octokit, options.clock);
+
+  const setBranch = (
+    repo: { readonly owner: string; readonly name: string },
+    branch: string,
+    sha: string,
+    force: boolean,
+  ) => setBranchWith(octokit, repo, branch, sha, force);
 
   // A GitHub App user token (ghu_) can read every public repo the user can, but can
   // only write where the app is installed. Installations are the source of truth
@@ -414,24 +472,8 @@ export function createGitHubGateway(token: string, options: { readonly clock?: V
         });
 
         const cleanBranch = input.targetRef.replace(/^refs\/heads\//, "");
-        const fullRef = `refs/heads/${cleanBranch}`;
 
-        try {
-          await octokit.rest.git.updateRef({
-            owner: parsed.owner,
-            repo: parsed.name,
-            ref: `heads/${cleanBranch}`,
-            sha: createdCommit.data.sha,
-            force: input.force ?? true,
-          });
-        } catch {
-          await octokit.rest.git.createRef({
-            owner: parsed.owner,
-            repo: parsed.name,
-            ref: fullRef,
-            sha: createdCommit.data.sha,
-          });
-        }
+        await setBranch(parsed, cleanBranch, createdCommit.data.sha, input.force ?? true);
 
         return {
           commitSha: createdCommit.data.sha,
