@@ -157,6 +157,7 @@ export class WorktreePool {
   async handoffIn(input: {
     readonly workspaceId: string;
     readonly baseSha: string;
+    readonly branch?: string;
     readonly files: ReadonlyArray<HandoffFile>;
   }): Promise<{ created: boolean; applied: number }> {
     return this.withWorkspace(input.workspaceId, async () => {
@@ -217,6 +218,10 @@ export class WorktreePool {
           await mkdir(path.dirname(target.absolute), { recursive: true });
           await writeFile(target.absolute, file.content, "utf8");
         }
+      }
+
+      if (input.branch !== undefined) {
+        await this.checkoutWorkingBranch(worktree, input.branch);
       }
 
       // A fresh private index: the baseline is this wake's content, nothing older.
@@ -364,6 +369,18 @@ export class WorktreePool {
     await rm(this.indexPath(workspaceId), { force: true });
     delete this.state[workspaceId];
     await this.save();
+  }
+
+  /**
+   * Puts the worktree on the workspace's working branch at the commit it already has, keeping
+   * its files, and makes the branch track `origin/<branch>` so a plain `git push` lands there.
+   * Content snapshots ignore HEAD, so this never changes what a handoff reports.
+   */
+  private async checkoutWorkingBranch(worktree: string, branch: string): Promise<void> {
+    await git(["check-ref-format", "--branch", branch], { cwd: worktree });
+    await git(["checkout", "--quiet", "--ignore-other-worktrees", "-B", branch], { cwd: worktree });
+    await git(["config", `branch.${branch}.remote`, "origin"], { cwd: worktree });
+    await git(["config", `branch.${branch}.merge`, `refs/heads/${branch}`], { cwd: worktree });
   }
 
   private async ensureCommit(sha: string): Promise<void> {
