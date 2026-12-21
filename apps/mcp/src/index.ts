@@ -16,6 +16,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { WorkerEnv } from "./env.ts";
 import { createDevSpaceMcpServer } from "./mcp-server.ts";
+import { constantTimeSecretEquals } from "./secrets.ts";
 import { logCostEvent } from "./telemetry.ts";
 import { buildWorkspaceDoName } from "./workspace-rpc.ts";
 
@@ -62,17 +63,6 @@ function parseOrgRole(role: string | undefined): OrgRole {
   }
 
   return "member";
-}
-
-async function constantTimeSecretEquals(provided: string, expected: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-
-  const [providedHash, expectedHash] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(provided)),
-    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
-  ]);
-
-  return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
 }
 
 async function verifyWorkspaceExistsForOrg(
@@ -212,6 +202,21 @@ async function resolvePrincipal(request: Request, env: WorkerEnv): Promise<Authe
 }
 
 const app = new Hono<{ Bindings: WorkerEnv }>();
+
+// Local QA only. `__DEVSPACE_QA_BOOTSTRAP__` is a build-time constant from
+// wrangler.jsonc `define`, false in the production environment, so esbuild drops
+// this branch and the module it imports from production bundles
+// (scripts/check-production-qa-boundary.mjs proves it). The handler also refuses
+// at runtime unless the request is local and carries the QA secret.
+if (typeof __DEVSPACE_QA_BOOTSTRAP__ !== "undefined" && __DEVSPACE_QA_BOOTSTRAP__) {
+  // The route path lives in the QA module so nothing QA-specific remains in a
+  // production bundle, not even inside the dead branch.
+  app.use(async (c, next) => {
+    const { qaBootstrapRoute } = await import("./qa-bootstrap.ts");
+
+    return qaBootstrapRoute(c.req.raw, c.env, () => buildAuth(c.env), next);
+  });
+}
 
 app.use(
   "*",

@@ -20,4 +20,13 @@ export interface WorkerEnv {
   readonly WORKSPACE_IDLE_TTL_MS?: string;
   readonly MAX_WORKSPACES_PER_ORG?: string;
   readonly MAX_VERIFY_RUNS_PER_ORG_PER_DAY?: string;
+  /** Local QA only (see .agents/skills/devspace-qa); never set in production. */
+  readonly DEVSPACE_QA_BOOTSTRAP_SECRET?: string;
+  /** The one repository QA may mutate, as owner/name. */
+  readonly DEVSPACE_QA_REPOSITORY?: string;
+}
+
+declare global {
+  /** Build-time constant from wrangler.jsonc `define`; false in the production environment. */
+  const __DEVSPACE_QA_BOOTSTRAP__: boolean | undefined;
 }
