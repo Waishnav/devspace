@@ -193,6 +193,11 @@ export interface WorkspaceOwnership {
   readonly version: number;
   /** `version` right after the last complete sync-back. */
   readonly syncedVersion: number | null;
+  /**
+   * Identifies the Codespace claim currently holding the workspace. A sync-back must carry it,
+   * so a reply that crosses a drop, a re-created workspace or a new claim is never applied.
+   */
+  readonly claimId?: string | null;
   readonly reason: string | null;
 }
 
@@ -226,9 +231,12 @@ export interface ClaimForCodespaceRpcInput extends HandoffParty {
   readonly expectedVersion: number;
   /** `fresh`: the edge files were just handed in. `resume`: the worktree already holds the workspace. */
   readonly mode: "fresh" | "resume";
+  readonly claimId: string;
 }
 
 export interface ApplyHandoffOutRpcInput extends HandoffParty {
+  /** The claim the sync-back was started for; anything else is stale and not applied. */
+  readonly claimId: string | null;
   readonly baseSha: string;
   readonly files: ReadonlyArray<{ readonly path: string; readonly change: "added" | "modified" | "deleted"; readonly content: string | null }>;
   readonly skipped: ReadonlyArray<{ readonly path: string; readonly reason: string }>;

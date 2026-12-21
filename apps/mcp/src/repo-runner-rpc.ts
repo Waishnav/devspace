@@ -155,7 +155,8 @@ export type HandoffOutRpcResult =
     }
   | RpcErrorResult;
 
-export type SyncBackOutcome = "edge" | "needs_wake" | "gone";
+/** `superseded`: the reply crossed a drop, a re-created workspace or a new claim, and was discarded. */
+export type SyncBackOutcome = "edge" | "needs_wake" | "gone" | "superseded";
 
 export interface StopRpcInput extends RunnerIdentity {
   readonly githubToken: string;

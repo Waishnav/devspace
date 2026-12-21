@@ -1869,7 +1869,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         this.ctx.storage.sql.exec("DELETE FROM devspace_handoff_baselines");
       }
 
-      const ownership = this.nextOwnership(current, { owner: "codespace" });
+      const ownership = this.nextOwnership(current, { owner: "codespace", claimId: input.claimId });
       this.persistOwnership(ownership);
 
       return { ok: true, ownership };
@@ -1894,6 +1894,10 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       if (current.owner === "edge") {
         // The edge may have accepted writes since; a late or repeated report must not overwrite them.
         return { ok: false, status: 409, error: "The edge owns this workspace; the sync-back is stale and was not applied." };
+      }
+
+      if ((current.claimId ?? null) !== input.claimId) {
+        return { ok: false, status: 409, error: "Superseded: the sync-back belongs to an earlier claim of this workspace and was not applied." };
       }
 
       this.ensureHandoffSchema();
@@ -1985,6 +1989,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           owner: "edge",
           syncedAt: new Date().toISOString(),
           syncedVersion: nextVersion,
+          claimId: null,
         });
       } else {
         ownership = this.nextOwnership(afterTouch, {
@@ -2051,7 +2056,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       this.ensureHandoffSchema();
       this.ctx.storage.sql.exec("DELETE FROM devspace_handoff_baselines");
-      const ownership = this.nextOwnership(current, { owner: "edge", reason: input.reason });
+      const ownership = this.nextOwnership(current, { owner: "edge", reason: input.reason, claimId: null });
       this.persistOwnership(ownership);
 
       return { ok: true, ownership };

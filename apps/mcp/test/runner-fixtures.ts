@@ -293,6 +293,8 @@ export class FakeRunner {
   failHandoffOut = false;
   /** Runs once, before the next handoff_in is answered: lets a test interleave an edge edit. */
   beforeHandoffInReply: (() => Promise<void>) | null = null;
+  /** Runs once, after the next handoff_out is captured and before it is answered: a reply in flight. */
+  beforeHandoffOutReply: (() => Promise<void>) | null = null;
   socket: WebSocket | null = null;
   shutdownReceived = 0;
 
@@ -527,15 +529,25 @@ export class FakeRunner {
         const tree = treeOf(worktree.files);
         worktree.reported = skipped.length === 0 ? { tree, files: new Map(worktree.files) } : null;
 
-        this.reply(frame.id, {
-          kind: "handoff_out",
-          workspaceId: frame.workspaceId,
-          baseSha: worktree.baseSha,
-          files,
-          skipped,
-          totalBytes: files.reduce((sum, file) => sum + (file.content?.length ?? 0), 0),
-          tree,
-        });
+        const report = () =>
+          this.reply(frame.id, {
+            kind: "handoff_out",
+            workspaceId: frame.workspaceId,
+            baseSha: worktree.baseSha,
+            files,
+            skipped,
+            totalBytes: files.reduce((sum, file) => sum + (file.content?.length ?? 0), 0),
+            tree,
+          });
+
+        const late = this.beforeHandoffOutReply;
+        this.beforeHandoffOutReply = null;
+
+        if (late) {
+          void late().then(report);
+        } else {
+          report();
+        }
 
         return;
       }

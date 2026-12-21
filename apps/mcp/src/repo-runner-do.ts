@@ -108,6 +108,8 @@ type OwnedRow = {
   readonly workspace_id: string;
   readonly organization_id: string;
   readonly status: OwnedWorkspaceStatus;
+  /** The claim this row is for; replies started for another claim are stale. */
+  readonly claim_id: string | null;
 }
 
 type ExecRow = {
@@ -133,6 +135,9 @@ type RunnerReply = { readonly ok: true; readonly body: RunnerResultBody } | { re
 type ServerRequest = Extract<ServerToRunnerFrame, { readonly id: string }>;
 
 type SyncBackResult = { outcome: SyncBackOutcome; applied: number; skipped: ReadonlyArray<{ path: string; reason: string }> };
+
+/** A reply that crossed a drop, a re-created workspace or a new claim: nothing was applied. */
+const SUPERSEDED: SyncBackResult = { outcome: "superseded", applied: 0, skipped: [] };
 
 function utcDay(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
@@ -207,7 +212,12 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         workspace_id TEXT PRIMARY KEY NOT NULL,
         organization_id TEXT NOT NULL,
         status TEXT NOT NULL,
+        claim_id TEXT,
         updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runner_worktree_orgs (
+        workspace_id TEXT PRIMARY KEY NOT NULL,
+        organization_id TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS runner_discards (
         workspace_id TEXT PRIMARY KEY NOT NULL,
@@ -307,26 +317,38 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
   private ownedRows(): OwnedRow[] {
     return this.ctx.storage.sql
-      .exec<OwnedRow>("SELECT workspace_id, organization_id, status FROM runner_workspaces ORDER BY workspace_id")
+      .exec<OwnedRow>("SELECT workspace_id, organization_id, status, claim_id FROM runner_workspaces ORDER BY workspace_id")
       .toArray();
   }
 
   private ownedRow(workspaceId: string): OwnedRow | null {
     return (
       this.ctx.storage.sql
-        .exec<OwnedRow>("SELECT workspace_id, organization_id, status FROM runner_workspaces WHERE workspace_id = ?", workspaceId)
+        .exec<OwnedRow>("SELECT workspace_id, organization_id, status, claim_id FROM runner_workspaces WHERE workspace_id = ?", workspaceId)
         .toArray()[0] ?? null
     );
   }
 
-  private setOwnedRow(ref: WorkspaceRef, status: OwnedWorkspaceStatus): void {
+  /** Sets the row's status; a claim id given replaces the row's, none keeps it. */
+  private setOwnedRow(ref: WorkspaceRef, status: OwnedWorkspaceStatus, claimId: string | null = null): void {
     this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO runner_workspaces (workspace_id, organization_id, status, updated_at) VALUES (?, ?, ?, ?)",
+      `INSERT INTO runner_workspaces (workspace_id, organization_id, status, claim_id, updated_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (workspace_id) DO UPDATE SET
+         organization_id = excluded.organization_id,
+         status = excluded.status,
+         claim_id = COALESCE(excluded.claim_id, runner_workspaces.claim_id),
+         updated_at = excluded.updated_at`,
       ref.workspaceId,
       ref.organizationId,
       status,
+      claimId,
       Date.now(),
     );
+  }
+
+  /** True while `row`'s claim is still the one this object holds for the workspace. */
+  private isCurrentClaim(row: OwnedRow): boolean {
+    return this.ownedRow(row.workspace_id)?.claim_id === row.claim_id;
   }
 
   private deleteOwnedRow(workspaceId: string): void {
@@ -342,7 +364,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
    * make the row agree: owned while the Codespace holds the workspace, absent otherwise.
    * Returns the marker, or "gone" when the workspace no longer exists or is not this runner's.
    */
-  private async reconcile(ref: WorkspaceRef): Promise<WorkspaceOwner | "gone"> {
+  private async reconcile(ref: WorkspaceRef, fromOwnFlight = false): Promise<WorkspaceOwner | "gone"> {
     const state = this.loadState();
 
     if (!state) {
@@ -353,21 +375,21 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       .getHandoffOwnership({ organizationId: ref.organizationId, userId: state.userId, repo: state.repo })
       .catch(() => null);
 
-    // Unknown: leave the cache alone rather than guess.
-    if (read === null || (!read.ok && read.status !== 404 && read.status !== 403)) {
-      return this.ownedRow(ref.workspaceId) ? "codespace" : "edge";
+    // Unknown, or not this caller's to know (403): leave the cache alone rather than guess.
+    if (read === null || (!read.ok && read.status !== 404)) {
+      return read !== null && !read.ok && read.status === 403 ? "gone" : this.ownedRow(ref.workspaceId) ? "codespace" : "edge";
     }
 
     const owner = read.ok ? read.ownership.owner : "gone";
 
-    if (this.inFlight.has(ref.workspaceId)) {
+    if (this.inFlight.has(ref.workspaceId) && !fromOwnFlight) {
       return owner;
     }
 
     if (owner === "edge" || owner === "gone" || this.isDiscarded(ref.workspaceId)) {
       this.deleteOwnedRow(ref.workspaceId);
     } else {
-      this.setOwnedRow(ref, "owned");
+      this.setOwnedRow(ref, "owned", read.ok ? (read.ownership.claimId ?? null) : null);
     }
 
     return owner;
@@ -376,6 +398,49 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   private async reconcileAll(): Promise<void> {
     for (const row of this.ownedRows()) {
       await this.reconcile({ organizationId: row.organization_id, workspaceId: row.workspace_id });
+    }
+  }
+
+  private async afterHello(runningExecIds: ReadonlyArray<string>): Promise<void> {
+    await this.sendPendingDiscards();
+    await this.reconcileExecs(runningExecIds);
+  }
+
+  /**
+   * A hello states what the runner is running. A command this object still counts as running
+   * but the runner does not is asked for by resume only: its result if the runner finished it
+   * while away, or `not_found` if the runner restarted, which closes it as lost. Never re-run.
+   */
+  private async reconcileExecs(runningExecIds: ReadonlyArray<string>): Promise<void> {
+    const running = new Set(runningExecIds);
+
+    const unfinished = this.ctx.storage.sql
+      .exec<{ readonly exec_id: string; readonly workspace_id: string; readonly command: string }>(
+        "SELECT exec_id, workspace_id, command FROM runner_execs WHERE finished_at IS NULL",
+      )
+      .toArray();
+
+    for (const row of unfinished) {
+      if (running.has(row.exec_id)) {
+        continue;
+      }
+
+      const reply = await this.request(
+        // Past any output: only the result, if the runner has one, comes back.
+        { type: "exec_request", id: crypto.randomUUID(), execId: row.exec_id, workspaceId: row.workspace_id, command: row.command, fromOffset: Number.MAX_SAFE_INTEGER, resumeOnly: true },
+        ACK_TIMEOUT_MS,
+      );
+
+      if (!reply.ok && (reply.error.code === "not_found" || reply.error.code === "unknown_workspace")) {
+        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: 0, error: "The runner restarted and lost this command." };
+        this.ctx.storage.sql.exec("UPDATE runner_execs SET finished_at = ?, outcome = ? WHERE exec_id = ? AND finished_at IS NULL", Date.now(), JSON.stringify(outcome), row.exec_id);
+        const buffer = this.buffers.get(row.exec_id);
+
+        if (buffer && !buffer.outcome) {
+          buffer.outcome = outcome;
+          this.wakeExecWaiters(row.exec_id);
+        }
+      }
     }
   }
 
@@ -420,18 +485,43 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return fail(403, "Forbidden: workspace belongs to a different organization.");
     }
 
+    // Which organization's workspace a worktree holds is recorded at every claim and outlives
+    // the row cache, so a missing row never lets another organization drop it.
+    const recordedOrg = this.ctx.storage.sql
+      .exec<{ readonly organization_id: string }>("SELECT organization_id FROM runner_worktree_orgs WHERE workspace_id = ?", ref.workspaceId)
+      .toArray()[0]?.organization_id;
+
+    if (recordedOrg !== undefined && recordedOrg !== ref.organizationId) {
+      return fail(403, "Forbidden: workspace belongs to a different organization.");
+    }
+
+    // With no record at all, WorkspaceDO decides. A workspace that no longer exists (404) may be
+    // dropped; one that belongs elsewhere (403) may not.
+    if (!row && recordedOrg === undefined) {
+      const state = this.loadState();
+
+      const truth = state
+        ? await this.workspaceStub(ref).getHandoffOwnership({ organizationId: ref.organizationId, userId: state.userId, repo: state.repo })
+        : fail(404, "No runner state.");
+
+      if (!truth.ok && truth.status !== 404) {
+        return fail(truth.status, truth.error);
+      }
+    }
+
     this.deleteOwnedRow(ref.workspaceId);
+    this.ctx.storage.sql.exec("DELETE FROM runner_worktree_orgs WHERE workspace_id = ?", ref.workspaceId);
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO runner_discards (workspace_id, done) VALUES (?, 0)", ref.workspaceId);
 
     const execIds = this.ctx.storage.sql
-      .exec<{ readonly exec_id: string }>("SELECT exec_id FROM runner_execs WHERE workspace_id = ?", ref.workspaceId)
+      .exec<{ readonly exec_id: string }>("SELECT exec_id FROM runner_execs WHERE workspace_id = ? AND organization_id = ?", ref.workspaceId, ref.organizationId)
       .toArray();
 
     for (const { exec_id: execId } of execIds) {
       this.buffers.delete(execId);
     }
 
-    this.ctx.storage.sql.exec("DELETE FROM runner_execs WHERE workspace_id = ?", ref.workspaceId);
+    this.ctx.storage.sql.exec("DELETE FROM runner_execs WHERE workspace_id = ? AND organization_id = ?", ref.workspaceId, ref.organizationId);
     const removed = this.runnerSocket() ? await this.discardWorktree(ref.workspaceId) : null;
 
     return { ok: true, worktreeRemoved: removed };
@@ -653,7 +743,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
           await this.touchActivity();
         }
 
-        void this.sendPendingDiscards();
+        void this.afterHello(frame.runningExecIds);
 
         return;
       }
@@ -941,6 +1031,9 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       released.push(row.workspace_id);
     }
 
+    // Its worktrees went with it.
+    this.ctx.storage.sql.exec("DELETE FROM runner_worktree_orgs");
+
     if (state) {
       this.saveState({ ...state, ...this.accrueUsage(state, Date.now()), codespaceName: null, lifecycle: "none", hello: null });
     }
@@ -1064,11 +1157,18 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       }
 
       // Recorded before the claim: if this object dies in between, the alarm still syncs it back.
-      this.setOwnedRow(input, "claiming");
-      const claimed = await workspace.claimForCodespace({ ...party, expectedVersion: prepared.ownership.version, mode });
+      // A fresh claim id per attempt: replies started for any earlier claim can never land on this one.
+      const claimId = crypto.randomUUID();
+      this.setOwnedRow(input, "claiming", claimId);
+      const claimed = await workspace.claimForCodespace({ ...party, expectedVersion: prepared.ownership.version, mode, claimId });
 
       if (claimed.ok) {
         this.setOwnedRow(input, "owned");
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO runner_worktree_orgs (workspace_id, organization_id) VALUES (?, ?)",
+          input.workspaceId,
+          input.organizationId,
+        );
         // A workspace id reused after a drop starts clean.
         this.ctx.storage.sql.exec("DELETE FROM runner_discards WHERE workspace_id = ?", input.workspaceId);
         await this.touchActivity();
@@ -1131,7 +1231,21 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     this.setOwnedRow(ref, "releasing");
     const reply = await this.request({ type: "handoff_out", id: crypto.randomUUID(), workspaceId: row.workspace_id }, HANDOFF_TIMEOUT_MS);
 
+    // The workspace was dropped, re-created or claimed again while the reply was in flight.
+    if (!this.isCurrentClaim(row)) {
+      return SUPERSEDED;
+    }
+
     if (!reply.ok || reply.body.kind !== "handoff_out") {
+      if (!reply.ok && reply.error.code === "unknown_workspace") {
+        // No worktree: let the marker decide rather than assume the Codespace still holds it.
+        const owner = await this.reconcile(ref, true);
+
+        if (owner === "edge" || owner === "gone") {
+          return { outcome: owner, applied: 0, skipped: [] };
+        }
+      }
+
       this.setOwnedRow(ref, "owned");
       const reason = reply.ok ? "unexpected reply" : reply.error.message;
       await workspace.markNeedsWake({ ...party, reason: `Sync-back failed: ${reason}` }).catch(() => undefined);
@@ -1141,9 +1255,14 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     const body = reply.body;
 
+    // The claim travels with the report: WorkspaceDO refuses one meant for another claim.
     const applied = await workspace
-      .applyHandoffOut({ ...party, baseSha: body.baseSha, files: body.files, skipped: body.skipped })
+      .applyHandoffOut({ ...party, claimId: row.claim_id, baseSha: body.baseSha, files: body.files, skipped: body.skipped })
       .catch(() => fail(500, "WorkspaceDO could not apply the sync-back."));
+
+    if (!this.isCurrentClaim(row) || (!applied.ok && applied.error.startsWith("Superseded"))) {
+      return SUPERSEDED;
+    }
 
     if (applied.ok && applied.ownership.owner === "edge") {
       this.deleteOwnedRow(row.workspace_id);
@@ -1196,6 +1315,10 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     const result = await this.syncBack(row, state);
     await this.touchActivity();
+
+    if (result.outcome === "superseded") {
+      return fail(409, "The workspace was dropped or claimed again while syncing back; nothing was applied.");
+    }
 
     return { ok: true, ownership: result.outcome === "gone" ? "edge" : result.outcome, applied: result.applied, skipped: result.skipped };
   }
@@ -1739,7 +1862,12 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     if (this.isConnected(state) && this.hasRunningExec()) {
       // Its exec_result is activity and arms a fresh alarm; if the runner died instead,
       // GitHub's idle timer stops the Codespace.
-      logCostEvent({ event: "runner.alarm.skipped", objectId: this.ctx.id.toString(), origin: "alarm", terminalReason: "command_running" });
+      // Never leave the Codespace up without an alarm: check again one idle period later. Bounded:
+      // a running row ends with its result, with a hello that no longer lists it, or at the
+      // runner's 10-minute limit, after which it no longer counts.
+      const nowMs = Date.now();
+      await this.ctx.storage.setAlarm(nowMs + state.idleMs);
+      logCostEvent({ event: "runner.alarm.skipped", objectId: this.ctx.id.toString(), origin: "alarm", terminalReason: "command_running", nextAlarmAt: new Date(nowMs + state.idleMs).toISOString() });
 
       return;
     }

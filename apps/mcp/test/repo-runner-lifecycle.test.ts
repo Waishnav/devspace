@@ -328,3 +328,111 @@ describe("bounded frames", () => {
     expect(polled.ok && polled.output).not.toContain("b");
   });
 });
+
+describe("an empty cache never widens access, and the marker decides", () => {
+  it("refuses a drop from another organization when the runner has no row for the workspace", async () => {
+    const { user, stub, runner } = await startedRunner("user_drop_org", 560);
+    await handIn(user, "ws_drop_org");
+    const started = await stub.exec({ organizationId: ORG, workspaceId: "ws_drop_org", command: "hold" });
+    const execId = started.ok ? started.execId : "";
+    await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => {
+      state.storage.sql.exec("DELETE FROM runner_workspaces");
+    });
+
+    const foreign = await stub.dropWorkspace({ organizationId: "org_evil", workspaceId: "ws_drop_org" });
+    expect(!foreign.ok && foreign.status).toBe(403);
+    expect(runner.worktrees.has("ws_drop_org")).toBe(true);
+    const polled = await stub.pollExec({ organizationId: ORG, execId });
+    expect(polled.ok).toBe(true);
+
+    // The owning organization may still drop it.
+    expect((await stub.dropWorkspace({ organizationId: ORG, workspaceId: "ws_drop_org" })).ok).toBe(true);
+    expect(runner.worktrees.has("ws_drop_org")).toBe(false);
+  });
+
+  it("does not keep a slot for a stale owned row once the marker says the edge holds the workspace", async () => {
+    const { user, stub, runner } = await startedRunner("user_stale_row", 561);
+
+    for (const [workspaceId, deleted] of [["ws_stale_edge", false], ["ws_stale_deleted", true]] as const) {
+      await handIn(user, workspaceId);
+      const out = await stub.handoffOut({ organizationId: ORG, workspaceId });
+      expect(out.ok && out.ownership).toBe("edge");
+
+      if (deleted) {
+        await workspaceStub(ORG, workspaceId).destroy(ORG);
+      }
+
+      // A crash left the row behind, and the runner's worktree is gone.
+      runner.worktrees.delete(workspaceId);
+      await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => {
+        state.storage.sql.exec(
+          "INSERT OR REPLACE INTO runner_workspaces (workspace_id, organization_id, status, updated_at) VALUES (?, ?, 'owned', ?)",
+          workspaceId,
+          ORG,
+          Date.now(),
+        );
+      });
+
+      const again = await stub.handoffOut({ organizationId: ORG, workspaceId });
+      expect(again.ok && again.ownership, workspaceId).not.toBe("needs_wake");
+      expect((await stub.getRunnerStatus()).ownedWorkspaces, workspaceId).toEqual([]);
+    }
+  });
+});
+
+describe("in-flight work is tied to the workspace generation it started for", () => {
+  it("discards a handoff_out reply that crosses a drop and a re-created workspace with the same id", async () => {
+    const { user, stub, runner } = await startedRunner("user_generation", 562);
+    await handIn(user, "ws_gen");
+    runner.write("ws_gen", "src/a.ts", "OLD-WORKSPACE-CONTENT\n");
+    const edge = workspaceStub(ORG, "ws_gen");
+
+    runner.beforeHandoffOutReply = async () => {
+      expect((await stub.dropWorkspace({ organizationId: ORG, workspaceId: "ws_gen" })).ok).toBe(true);
+      expect((await edge.destroy(ORG, { discardCodespaceChanges: true })).ok).toBe(true);
+      await handIn(user, "ws_gen");
+      runner.write("ws_gen", "src/a.ts", "NEW-WORKSPACE-CONTENT\n");
+    };
+
+    await stub.handoffOut({ organizationId: ORG, workspaceId: "ws_gen" });
+
+    const ownership = await edge.getOwnership(ORG);
+    expect(ownership.ok && ownership.ownership.owner).toBe("codespace");
+    const read = await edge.readFile({ organizationId: ORG, path: "src/a.ts" });
+    expect(read.ok && read.content).not.toContain("OLD-WORKSPACE-CONTENT");
+    expect(runner.read("ws_gen", "src/a.ts")).toBe("NEW-WORKSPACE-CONTENT\n");
+
+    // The new generation still syncs back normally.
+    const out = await stub.handoffOut({ organizationId: ORG, workspaceId: "ws_gen" });
+    expect(out.ok && out.ownership).toBe("edge");
+    const synced = await edge.readFile({ organizationId: ORG, path: "src/a.ts" });
+    expect(synced.ok && synced.content).toContain("NEW-WORKSPACE-CONTENT");
+  });
+});
+
+describe("a hello is the runner's statement of what is running", () => {
+  it("stops the Codespace when the runner restarted and forgot a command", async () => {
+    const { user, stub, runner, codespaceName } = await startedRunner("user_restart_exec", 563);
+    await handIn(user, "ws_restart_exec");
+    const started = await stub.exec({ organizationId: ORG, workspaceId: "ws_restart_exec", command: "hold" });
+    expect(started.ok).toBe(true);
+
+    runner.restart();
+    expect(await runner.connect()).toBe(101);
+    await waitConnected(stub);
+    await settle(10);
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(github.codespaces.get(codespaceName)?.codespace.state).toBe("Shutdown");
+  });
+
+  it("leaves an alarm armed whenever it skips for a running command", async () => {
+    const { user, stub, codespaceName } = await startedRunner("user_skip_armed", 564);
+    await handIn(user, "ws_skip_armed");
+    expect((await stub.exec({ organizationId: ORG, workspaceId: "ws_skip_armed", command: "hold" })).ok).toBe(true);
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(github.codespaces.get(codespaceName)?.codespace.state).toBe("Available");
+    expect(await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => state.storage.getAlarm())).not.toBeNull();
+  });
+});
