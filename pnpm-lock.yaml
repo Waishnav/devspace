@@ -302,6 +302,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 22.20.8
+      fast-check:
+        specifier: ^4.10.2
+        version: 4.10.2
       typescript:
         specifier: 'catalog:'
         version: 5.9.3

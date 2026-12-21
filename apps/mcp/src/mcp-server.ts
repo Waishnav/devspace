@@ -12,6 +12,7 @@ import { and, count, eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { WorkerEnv } from "./env.ts";
+import { recordRepoSetupState } from "./repo-settings.ts";
 import { logCostEvent } from "./telemetry.ts";
 import { tryExecuteWorkerCommand } from "./worker-commands.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
@@ -268,6 +269,9 @@ export function createDevSpaceMcpServer(
             target: workspace.id,
             set: { updatedAt: now, status: "active" },
           });
+
+        // GET /api/repos reads the CI badge from here instead of asking GitHub per repository.
+        await recordRepoSetupState(db, principal.organizationId, data.metadata.repo, data.metadata.setupState);
       } catch (err) {
         logCostEvent({
           event: "workspace.open.d1_upsert_failed",

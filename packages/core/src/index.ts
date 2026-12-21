@@ -1,3 +1,5 @@
+export * from "./compute.ts";
+
 export * from "./edits.ts";
 
 export * from "./errors.ts";
