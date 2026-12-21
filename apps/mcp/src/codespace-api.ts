@@ -5,7 +5,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { Context, Hono } from "hono";
-import { registerRepoRunnerRow, runnerStubFor } from "./codespace-routing.ts";
+import { CALL_WAIT_MS, registerRepoRunnerRow, runnerStubFor, startWithin } from "./codespace-routing.ts";
 import type { WorkerEnv } from "./env.ts";
 import type { WorkspaceRef } from "./repo-runner-rpc.ts";
 import { getOrganizationKind, getRepoSettings, repoKey } from "./repo-settings.ts";
@@ -177,20 +177,33 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
       devcontainerPath = bootstrap.devcontainerPath;
     }
 
-    const started = await runner.ensureStarted({
-      operationId: `op_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
-      userId: principal.userId,
-      repo,
-      githubToken: principal.githubToken,
-      ref,
-      devcontainerPath,
-      machine: settings.codespaceMachine,
-      idleMinutes: settings.codespaceIdleMinutes,
-      retentionDays: settings.codespaceRetentionDays,
-      dailyHoursCap: settings.codespaceDailyHoursCap,
-    });
+    // A start asked for while GitHub is still stopping it becomes a start once the stop finishes.
+    const started = await startWithin(
+      runner,
+      {
+        operationId: `op_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
+        userId: principal.userId,
+        repo,
+        githubToken: principal.githubToken,
+        ref,
+        devcontainerPath,
+        machine: settings.codespaceMachine,
+        idleMinutes: settings.codespaceIdleMinutes,
+        retentionDays: settings.codespaceRetentionDays,
+        dailyHoursCap: settings.codespaceDailyHoursCap,
+      },
+      Date.now() + CALL_WAIT_MS,
+    );
 
-    return started.ok ? c.json(started) : c.json({ error: started.error }, started.status);
+    if (!started.ok) {
+      return c.json({ error: started.error }, started.status);
+    }
+
+    if (started.status === "stopping") {
+      return c.json({ error: "The Codespace is still shutting down from its last stop; GitHub cannot start it until that finishes. Try again in a moment." }, 409);
+    }
+
+    return c.json(started);
   });
 
   app.post("/api/repos/:owner/:name/codespace/stop", async (c) => {

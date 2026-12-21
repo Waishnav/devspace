@@ -19,6 +19,10 @@
  *   share values for workspaces with no active time.
  * - Verify runs: `verify.started` events. Ended in a pull request: at least one
  *   `workspace.pull_request` event (a successful `gh pr create`).
+ * - Waiting for the machine: a tool call whose reply only said the Codespace was coming up
+ *   (`waitingForMachine`, nothing ran) is not a call: it is left out of every count, its
+ *   duration is summed as wait time, and it still marks activity and the first moment a
+ *   machine was needed.
  * - Machine-on share of active time: for each workspace, the part of its active
  *   time (the same gaps as above) during which its repository's Codespace was on,
  *   divided by its active time. A machine is on from `machine.on` to the next
@@ -50,6 +54,9 @@ export type ReportEvent =
       readonly binary: string | undefined;
       readonly form: string | undefined;
       readonly runner: string | undefined;
+      /** The reply only said the machine was coming up; nothing ran. */
+      readonly waiting: boolean;
+      readonly elapsedMs: number;
     }
   | { readonly event: "verify.started"; readonly at: number; readonly workspaceId: string }
   | { readonly event: "verify.finished"; readonly at: number; readonly workspaceId: string; readonly status: string }
@@ -82,6 +89,8 @@ const RoutingLine = z.union([
     binary: Label,
     form: Label,
     runner: Label,
+    waitingForMachine: z.boolean().optional(),
+    elapsedMs: z.number().optional(),
   }),
   z.object({
     timestamp: Timestamp,
@@ -120,7 +129,17 @@ export function parseReportEvent(line: string): ReportEvent | undefined {
 
   switch (record.event) {
     case "tool.call":
-      return { event: "tool.call", at, workspaceId: record.workspaceId, class: record.class, binary: record.binary, form: record.form, runner: record.runner };
+      return {
+        event: "tool.call",
+        at,
+        workspaceId: record.workspaceId,
+        class: record.class,
+        binary: record.binary,
+        form: record.form,
+        runner: record.runner,
+        waiting: record.waitingForMachine === true,
+        elapsedMs: record.elapsedMs ?? 0,
+      };
     case "verify.started":
     case "workspace.pull_request":
       return { event: record.event, at, workspaceId: record.workspaceId };
@@ -155,6 +174,8 @@ export interface WorkspaceRouting {
   readonly endedInPullRequest: boolean;
   /** The runner (user, repository) its calls named; null in `ci` mode. */
   readonly runner: string | null;
+  /** Time its calls spent waiting for the machine to come up (replies where nothing ran). */
+  readonly machineWaitMs: number;
   /** Active time while its Codespace was on. */
   readonly machineOnActiveMs: number;
   /** null when the workspace had no active time. */
@@ -178,6 +199,7 @@ export interface RoutingReport {
     /** null when no workspace had active time. */
     readonly machineOnShare: number | null;
     readonly machineOnMs: number;
+    readonly machineWaitMs: number;
   };
 }
 
@@ -280,7 +302,10 @@ function overlapMs(left: ReadonlyArray<Interval>, right: ReadonlyArray<Interval>
 export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): RoutingReport {
   // Stable sort: ties keep input order.
   const ordered = events.map((event, index) => ({ event, index })).sort((a, b) => a.event.at - b.event.at || a.index - b.index);
-  const calls = ordered.flatMap(({ event }) => (event.event === "tool.call" ? [event] : []));
+  // Every tool call, waiting replies included, makes up active time; only calls that did
+  // something are counted as calls.
+  const allCalls = ordered.flatMap(({ event }) => (event.event === "tool.call" ? [event] : []));
+  const calls = allCalls.filter((call) => !call.waiting);
   const ids = new Set<string>();
 
   for (const { event } of ordered) {
@@ -297,18 +322,22 @@ export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): Routin
   );
 
   const workspaces = [...ids].sort().map((workspaceId): WorkspaceRouting => {
-    const own = calls.filter((call) => call.workspaceId === workspaceId);
+    const every = allCalls.filter((call) => call.workspaceId === workspaceId);
+    const own = every.filter((call) => !call.waiting);
     const byClass = emptyClassCounts();
 
     for (const call of own) {
       byClass[call.class] += 1;
     }
 
-    const firstMachine = own.findIndex((call) => call.class === "machine_needed");
-    const times = own.map((call) => call.at);
+    // The first moment a machine was needed, whether that call ran or only waited for it.
+    const firstMachineAt = every.findIndex((call) => call.class === "machine_needed");
+    const firstMachine = firstMachineAt === -1 ? -1 : every.slice(0, firstMachineAt).filter((call) => !call.waiting).length;
+    const times = every.map((call) => call.at);
     const total = activeMs(times);
-    const before = firstMachine === -1 ? 0 : activeMs(times.slice(0, firstMachine + 1));
-    const runner = own.find((call) => call.runner !== undefined)?.runner ?? null;
+    const before = firstMachineAt === -1 ? 0 : activeMs(times.slice(0, firstMachineAt + 1));
+    const runner = every.find((call) => call.runner !== undefined)?.runner ?? null;
+    const machineWaitMs = every.reduce((sum, call) => sum + (call.waiting ? call.elapsedMs : 0), 0);
     const machineOnActiveMs = runner === null ? 0 : overlapMs(activeIntervals(times), onIntervals.get(runner) ?? []);
 
     return {
@@ -323,6 +352,7 @@ export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): Routin
         ({ event }) => event.event === "workspace.pull_request" && event.workspaceId === workspaceId,
       ),
       runner,
+      machineWaitMs,
       machineOnActiveMs,
       machineOnShare: total === 0 ? null : machineOnActiveMs / total,
     };
@@ -366,6 +396,7 @@ export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): Routin
       workspacesEndedInPullRequest: workspaces.filter((workspace) => workspace.endedInPullRequest).length,
       machineOnShare: totalActiveMs === 0 ? null : totalMachineOnMs / totalActiveMs,
       machineOnMs: totalMachineOnMs,
+      machineWaitMs: workspaces.reduce((sum, workspace) => sum + workspace.machineWaitMs, 0),
     },
   };
 }
@@ -394,6 +425,7 @@ export function formatRoutingReport(report: RoutingReport): string {
       `  verify runs: ${workspace.verifyRuns}`,
       `  ended in a pull request: ${workspace.endedInPullRequest ? "yes" : "no"}`,
       `  machine-on share of active time: ${percent(workspace.machineOnShare)} (${seconds(workspace.machineOnActiveMs)}${workspace.runner === null ? ", no Codespace" : ""})`,
+      `  waiting for the machine: ${seconds(workspace.machineWaitMs)}`,
     );
   }
 
@@ -413,6 +445,7 @@ export function formatRoutingReport(report: RoutingReport): string {
     `  verify runs: ${overall.verifyRuns} (outcomes: ${pairs(overall.verifyOutcomes)})`,
     `  workspaces ended in a pull request: ${overall.workspacesEndedInPullRequest}`,
     `  machine-on share of active time: ${percent(overall.machineOnShare)} (${seconds(overall.machineOnMs)} of active time with a Codespace on)`,
+    `  waiting for the machine: ${seconds(overall.machineWaitMs)} (replies where nothing ran yet; not counted as calls)`,
   );
 
   return `${lines.join("\n")}\n`;

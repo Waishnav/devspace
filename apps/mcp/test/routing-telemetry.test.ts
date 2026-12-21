@@ -82,6 +82,7 @@ const ToolCallEvent = z
     elapsedMs: z.number(),
     servedBy: z.enum(["edge", "codespace"]).optional(),
     runner: z.string().optional(),
+    waitingForMachine: z.boolean().optional(),
   })
   .strict();
 

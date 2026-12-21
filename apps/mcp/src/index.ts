@@ -639,6 +639,10 @@ app.get("/api/workspaces/:id/status", async (c) => {
     // The edge's diff is the last state synced back; the Codespace may have changed files since.
     codespaceHasNewerChanges: filesHeldBy !== "edge",
     syncedAt: ownership.ok ? ownership.ownership.syncedAt : null,
+    // Why the files are not on the edge, and which changes a sync-back could not carry.
+    ownership: ownership.ok
+      ? { owner: filesHeldBy, reason: ownership.ownership.reason, syncedAt: ownership.ownership.syncedAt, unsynced: ownership.ownership.unsynced ?? [] }
+      : null,
   });
 });
 

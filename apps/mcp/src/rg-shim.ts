@@ -163,17 +163,7 @@ const VALUE_LONG = new Set(VALUE_SHORT.values());
  * Real ripgrep flags the shim does not implement. Telemetry names a refused flag
  * only when it is one of these; any other text typed as a flag is `rg <unknown flag>`.
  */
-const KNOWN_UNSUPPORTED_FLAGS = new Set([
-  ...["-U", "-P", "-S", "-s", "-L", "-H", "-I", "-z", "-u", "-a", "-x", "-r", "-b", "-T", "-E", "-f", "-0", "-j", "-M", "-p", "-h", "-V"],
-  ...["--multiline", "--multiline-dotall", "--pcre2", "--engine", "--smart-case", "--case-sensitive", "--follow"],
-  ...["--with-filename", "--no-filename", "--null", "--null-data", "--unrestricted", "--text", "--binary", "--line-regexp"],
-  ...["--replace", "--passthru", "--type-not", "--type-add", "--type-clear", "--type-list", "--iglob", "--glob-case-insensitive"],
-  ...["--no-ignore", "--no-ignore-vcs", "--no-ignore-dot", "--no-ignore-parent", "--ignore-file", "--no-config", "--one-file-system"],
-  ...["--json", "--vimgrep", "--stats", "--trim", "--sort", "--sortr", "--max-depth", "--max-filesize", "--max-columns"],
-  ...["--heading", "--column", "--byte-offset", "--context-separator", "--field-match-separator", "--files-without-match"],
-  ...["--count-matches", "--include-zero", "--encoding", "--file", "--threads", "--color", "--colors", "--pretty", "--crlf"],
-  ...["--search-zip", "--no-messages", "--no-unicode", "--line-buffered", "--block-buffered", "--debug", "--version", "--help"],
-]);
+const KNOWN_UNSUPPORTED_FLAGS = new Set(['-U', '-P', '-S', '-s', '-L', '-H', '-I', '-z', '-u', '-a', '-x', '-r', '-b', '-T', '-E', '-f', '-0', '-j', '-M', '-p', '-h', '-V', '--multiline', '--multiline-dotall', '--pcre2', '--engine', '--smart-case', '--case-sensitive', '--follow', '--with-filename', '--no-filename', '--null', '--null-data', '--unrestricted', '--text', '--binary', '--line-regexp', '--replace', '--passthru', '--type-not', '--type-add', '--type-clear', '--type-list', '--iglob', '--glob-case-insensitive', '--no-ignore', '--no-ignore-vcs', '--no-ignore-dot', '--no-ignore-parent', '--ignore-file', '--no-config', '--one-file-system', '--json', '--vimgrep', '--stats', '--trim', '--sort', '--sortr', '--max-depth', '--max-filesize', '--max-columns', '--heading', '--column', '--byte-offset', '--context-separator', '--field-match-separator', '--files-without-match', '--count-matches', '--include-zero', '--encoding', '--file', '--threads', '--color', '--colors', '--pretty', '--crlf', '--search-zip', '--no-messages', '--no-unicode', '--line-buffered', '--block-buffered', '--debug', '--version', '--help']);
 
 function refuse(flag: string): never {
   throw new RgUsageError(

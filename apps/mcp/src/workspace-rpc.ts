@@ -199,6 +199,14 @@ export interface WorkspaceOwnership {
    */
   readonly claimId?: string | null;
   readonly reason: string | null;
+  /** Changes the last sync-back could not carry to the edge; null after a complete one. */
+  readonly unsynced?: ReadonlyArray<HandoffSkippedFile> | null;
+  /**
+   * One or two plain lines for the model about something it cannot see (a partial sync-back, a
+   * missed one, Codespace changes discarded), shown with the next tool result for this workspace
+   * and then cleared.
+   */
+  readonly notice?: string | null;
 }
 
 /** Identifies the runner side: tenant checks stay in WorkspaceDO. */
@@ -241,12 +249,38 @@ export interface ApplyHandoffOutRpcInput extends HandoffParty {
   readonly claimId: string | null;
   readonly baseSha: string;
   readonly files: ReadonlyArray<{ readonly path: string; readonly change: "added" | "modified" | "deleted"; readonly content: string | null }>;
-  readonly skipped: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
+  readonly skipped: ReadonlyArray<{ readonly path: string; readonly reason: string; readonly bytes?: number }>;
 }
 
 export interface HandoffSkippedFile {
   readonly path: string;
   readonly reason: string;
+  readonly bytes?: number;
+}
+
+const SKIP_REASONS: ReadonlyMap<string, string> = new Map([
+  ["file_too_large", "larger than the 1 MiB file limit"],
+  ["handoff_too_large", "over the 20 MiB sync-back limit"],
+  ["too_many_files", "over the changed-file limit"],
+  ["binary", "a binary file"],
+  ["unsupported_type", "not a regular file"],
+  ["invalid_path", "an invalid path"],
+  ["base_mismatch", "the Codespace is on a different base commit"],
+  ["command_running", "a command was still running"],
+  ["sync_back_failed", "the sync-back failed"],
+  ["apply_failed", "the edge could not apply it"],
+]);
+
+/** "big.bin (larger than the 1 MiB file limit, 1048586 bytes), and 2 more" */
+export function describeUnsynced(files: ReadonlyArray<HandoffSkippedFile>): string {
+  const shown = files.slice(0, 5).map((file) => {
+    const why = SKIP_REASONS.get(file.reason) ?? file.reason;
+    const name = file.path === "." ? "the workspace" : file.path;
+
+    return `${name} (${why}${file.bytes === undefined ? "" : `, ${file.bytes} bytes`})`;
+  });
+
+  return files.length > 5 ? `${shown.join(", ")}, and ${files.length - 5} more` : shown.join(", ");
 }
 
 export type ApplyHandoffOutRpcResult =
@@ -277,3 +311,9 @@ export type RoutingRpcResult =
       readonly ownership: WorkspaceOwnership;
     }
   | RpcErrorResult;
+
+export interface TakeNoticeRpcInput {
+  readonly organizationId: string;
+  /** The notice as delivered; cleared only if it is still the current one. */
+  readonly notice: string;
+}

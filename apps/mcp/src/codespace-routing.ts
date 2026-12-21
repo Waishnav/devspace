@@ -14,11 +14,11 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { WorkerEnv } from "./env.ts";
 import { getRepoSettings, repoKey } from "./repo-settings.ts";
 import type { RepoRunnerDO } from "./repo-runner-do.ts";
-import { buildRepoRunnerKey, type ExecRpcResult } from "./repo-runner-rpc.ts";
+import { buildRepoRunnerKey, type EnsureStartedRpcInput, type EnsureStartedRpcResult, type ExecRpcResult, type RunnerStatus } from "./repo-runner-rpc.ts";
 import { ensureBootstrapRef } from "./runner-bootstrap.ts";
 import { logCostEvent } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
-import type { WorkspaceOwner, WorkspaceOwnership } from "./workspace-rpc.ts";
+import { buildWorkspaceDoName, type WorkspaceOwner, type WorkspaceOwnership } from "./workspace-rpc.ts";
 
 // ---------------------------------------------------------------------------
 // The routing decision (pure)
@@ -161,9 +161,18 @@ export async function registerRepoRunnerRow(env: WorkerEnv, organizationId: stri
   }
 }
 
+/**
+ * - ok: the Codespace holds the workspace and its runner is connected.
+ * - `waiting`: the machine is not ready yet; nothing ran (telemetry counts it as waiting).
+ * - `edge`: a sync-back finished meanwhile and the edge holds the files: serve it there.
+ */
 export type WakeOutcome =
   | { readonly ok: true; readonly runner: DurableObjectStub<RepoRunnerDO> }
-  | { readonly ok: false; readonly result: ToolText };
+  | { readonly ok: false; readonly kind: "refused" | "waiting"; readonly result: ToolText }
+  | { readonly ok: false; readonly kind: "edge" };
+
+const refused = (message: string): WakeOutcome => ({ ok: false, kind: "refused", result: text(message, true) });
+const waiting = (message: string): WakeOutcome => ({ ok: false, kind: "waiting", result: text(message, true) });
 
 export interface WakeOptions {
   readonly env: WorkerEnv;
@@ -180,28 +189,64 @@ export interface WakeOptions {
  * wait for the runner by polling (the Worker waits, never a Durable Object), then hand the
  * workspace in or resume on its worktree. Starts a Codespace at most once per call.
  */
+function isSyncingBack(status: RunnerStatus, workspaceId: string): boolean {
+  return status.ownedWorkspaces.some((entry) => entry.workspaceId === workspaceId && entry.status === "releasing");
+}
+
+const STILL_STOPPING = (name: string) =>
+  `[devspace] This workspace's Codespace (${name}) is still shutting down from its last stop, and GitHub cannot start it until that finishes. Nothing has run yet; run the same command again in a few seconds.`;
+
+/**
+ * ensureStarted, asked again while GitHub is still stopping the Codespace (a start is refused
+ * until it is Shutdown), so a start requested during a stop becomes a start within the deadline.
+ */
+export async function startWithin(runner: DurableObjectStub<RepoRunnerDO>, input: EnsureStartedRpcInput, deadline: number): Promise<EnsureStartedRpcResult> {
+  let started = await runner.ensureStarted(input);
+
+  for (let attempt = 0; started.ok && started.status === "stopping" && Date.now() < deadline; attempt += 1) {
+    await sleep(Math.min(1000 + 500 * attempt, Math.max(0, deadline - Date.now())));
+    started = await runner.ensureStarted(input);
+  }
+
+  return started;
+}
+
 export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
   const { env, principal, metadata } = options;
   const startedAt = Date.now();
 
   if (!codespacesEnabled(env)) {
-    return { ok: false, result: text("Codespace mode is disabled on this DevSpace server right now, and this workspace's files are held by its Codespace. Try again later.", true) };
+    return refused("Codespace mode is disabled on this DevSpace server right now, and this workspace's files are held by its Codespace. Try again later.");
   }
 
   // A Codespace belongs to one GitHub user; nobody else's call may use or bill it.
   if (principal.userId !== metadata.userId) {
-    return {
-      ok: false,
-      result: text("This workspace's files are in its creator's GitHub Codespace, which only they can use. Ask them to continue, or open your own workspace.", true),
-    };
+    return refused("This workspace's files are in its creator's GitHub Codespace, which only they can use. Ask them to continue, or open your own workspace.");
   }
 
   if (!principal.githubToken) {
-    return { ok: false, result: text("No GitHub token linked to this session. Sign in with GitHub at DevSpace.", true) };
+    return refused("No GitHub token linked to this session. Sign in with GitHub at DevSpace.");
   }
 
   const runner = runnerStubFor(env, metadata.userId, metadata.repo);
   let status = await runner.getRunnerStatus();
+
+  // A sync-back (a stop) is moving this workspace to the edge right now. Claiming it again would
+  // cut that sync-back short; wait for it, then follow the marker.
+  for (let attempt = 0; isSyncingBack(status, options.workspaceId) && Date.now() < options.deadline; attempt += 1) {
+    await sleep(Math.min(pollDelay(attempt), Math.max(0, options.deadline - Date.now())));
+    status = await runner.getRunnerStatus();
+  }
+
+  if (isSyncingBack(status, options.workspaceId)) {
+    return waiting("[devspace] This workspace is being synced back from its Codespace. Nothing has run yet; run the same command again in a moment.");
+  }
+
+  const marker = await env.WORKSPACE_DO.getByName(buildWorkspaceDoName(options.organizationId, options.workspaceId)).getRouting(options.organizationId);
+
+  if (marker.ok && marker.ownership.owner === "edge" && options.ownership.owner !== "edge") {
+    return { ok: false, kind: "edge" };
+  }
 
   if (!status.connected) {
     const settings = await loadComputeSettings(env, options.organizationId, metadata.repo);
@@ -214,28 +259,36 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
       const bootstrap = await ensureBootstrapRef(env, principal.githubToken, metadata.repo);
 
       if (!bootstrap.ok) {
-        return { ok: false, result: text(`Could not prepare a Codespace for ${metadata.repo}: ${bootstrap.error}`, true) };
+        return refused(`Could not prepare a Codespace for ${metadata.repo}: ${bootstrap.error}`);
       }
 
       ref = bootstrap.ref;
       devcontainerPath = bootstrap.devcontainerPath;
     }
 
-    const started = await runner.ensureStarted({
-      operationId: `op_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
-      userId: metadata.userId,
-      repo: metadata.repo,
-      githubToken: principal.githubToken,
-      ref,
-      devcontainerPath,
-      machine: settings.codespaceMachine,
-      idleMinutes: settings.codespaceIdleMinutes,
-      retentionDays: settings.codespaceRetentionDays,
-      dailyHoursCap: settings.codespaceDailyHoursCap,
-    });
+    const started = await startWithin(
+      runner,
+      {
+        operationId: `op_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
+        userId: metadata.userId,
+        repo: metadata.repo,
+        githubToken: principal.githubToken,
+        ref,
+        devcontainerPath,
+        machine: settings.codespaceMachine,
+        idleMinutes: settings.codespaceIdleMinutes,
+        retentionDays: settings.codespaceRetentionDays,
+        dailyHoursCap: settings.codespaceDailyHoursCap,
+      },
+      options.deadline,
+    );
 
     if (!started.ok) {
-      return { ok: false, result: text(started.error, true) };
+      return refused(started.error);
+    }
+
+    if (started.status === "stopping") {
+      return waiting(STILL_STOPPING(started.codespaceName));
     }
 
     for (let attempt = 0; Date.now() < options.deadline; attempt += 1) {
@@ -264,16 +317,12 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
         ? "A new Codespace takes about 1 to 3 minutes"
         : "A new Codespace takes about 1 to 3 minutes, a stopped one about 10 to 30 seconds";
 
-      return {
-        ok: false,
-        result: text(
-          [
-            `[devspace] Waking this workspace's Codespace (${started.codespaceName}, ${started.status}${since === null ? "" : `, ${since}s so far`}). Nothing has run yet.`,
-            `${expect}. Run the same command again to continue; it runs as soon as the Codespace is ready.`,
-          ].join("\n"),
-          true,
-        ),
-      };
+      return waiting(
+        [
+          `[devspace] Waking this workspace's Codespace (${started.codespaceName}, ${started.status}${since === null ? "" : `, ${since}s so far`}). Nothing has run yet.`,
+          `${expect}. Run the same command again to continue; it runs as soon as the Codespace is ready.`,
+        ].join("\n"),
+      );
     }
   }
 
@@ -299,7 +348,7 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
     });
 
     if (!handed.ok) {
-      return { ok: false, result: text(`Could not hand the workspace to its Codespace: ${handed.error}`, true) };
+      return refused(`Could not hand the workspace to its Codespace: ${handed.error}`);
     }
   }
 
@@ -307,7 +356,12 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
 }
 
 /** Runs the call in the Codespace, after making sure the Codespace holds the workspace. */
-export async function serveInCodespace(ctx: RoutingContext, call: CodespaceCall): Promise<ToolText> {
+export type ServeOutcome =
+  | { readonly kind: "served"; readonly result: ToolText }
+  | { readonly kind: "waiting"; readonly result: ToolText }
+  | { readonly kind: "edge" };
+
+export async function serveInCodespace(ctx: RoutingContext, call: CodespaceCall): Promise<ServeOutcome> {
   const deadline = Date.now() + CALL_WAIT_MS;
 
   const woke = await wakeAndClaim({
@@ -321,7 +375,7 @@ export async function serveInCodespace(ctx: RoutingContext, call: CodespaceCall)
   });
 
   if (!woke.ok) {
-    return woke.result;
+    return woke.kind === "edge" ? { kind: "edge" } : { kind: woke.kind === "waiting" ? "waiting" : "served", result: woke.result };
   }
 
   const ref = { organizationId: ctx.principal.organizationId, workspaceId: ctx.workspaceId };
@@ -330,11 +384,11 @@ export async function serveInCodespace(ctx: RoutingContext, call: CodespaceCall)
     case "read":
     case "write":
     case "edit":
-      return fileOpResult(call, await woke.runner.fileOp({ ...ref, operation: toOperation(call) }));
+      return { kind: "served", result: fileOpResult(call, await woke.runner.fileOp({ ...ref, operation: toOperation(call) })) };
     case "bash":
-      return execInCodespace(woke.runner, ref, call.command, deadline);
+      return { kind: "served", result: await execInCodespace(woke.runner, ref, call.command, deadline) };
     case "show_changes":
-      return showChangesInCodespace(ctx, woke.runner, ref, deadline);
+      return { kind: "served", result: await showChangesInCodespace(ctx, woke.runner, ref, deadline) };
   }
 }
 
@@ -578,7 +632,8 @@ export async function syncBackToEdge(options: WakeOptions): Promise<string | nul
   const woke = await wakeAndClaim(options);
 
   if (!woke.ok) {
-    return woke.result.content.map((part) => part.text).join("\n");
+    // A sync-back that just finished leaves nothing to do.
+    return woke.kind === "edge" ? null : woke.result.content.map((part) => part.text).join("\n");
   }
 
   const synced = await woke.runner.handoffOut({ organizationId: options.organizationId, workspaceId: options.workspaceId });

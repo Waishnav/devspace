@@ -5,6 +5,7 @@ import {
   VIRTUAL_SETUP_SKILL_PATH,
   parseRepoFullName,
   type AuthenticatedPrincipal,
+  type WorkspaceMetadata,
 } from "@devspace/core";
 import { createDb, workspace } from "@devspace/db";
 import { createGitHubGateway } from "@devspace/github";
@@ -17,6 +18,7 @@ import {
   codespacesEnabled,
   decideRoute,
   loadComputeSettings,
+  runnerStubFor,
   runnerTelemetryId,
   serveInCodespace,
   virtualRead,
@@ -125,6 +127,10 @@ interface ToolCallRecord {
   signals: ReadonlyArray<CallSignal>;
   servedBy?: "edge" | "codespace";
   runner?: string;
+  /** The reply only says the machine is coming up; nothing ran. */
+  waitingForMachine?: boolean;
+  /** A one-time notice for the model about this workspace, and how to mark it delivered. */
+  notice?: { readonly text: string; readonly take: () => Promise<void> };
 }
 
 export type WaitUntilFn = (task: Promise<void>) => void;
@@ -153,7 +159,7 @@ export function createDevSpaceMcpServer(
    * Runs one tool call and emits exactly one `tool.call` event for it, whether it
    * returns, reports an error or throws. Handlers add what they learn to `call`.
    */
-  const trackToolCall = async <T extends { readonly isError?: boolean }>(
+  const trackToolCall = async <T extends { readonly isError?: boolean; readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }> }>(
     tool: string,
     workspaceId: string | undefined,
     handler: (call: ToolCallRecord) => Promise<T>,
@@ -165,6 +171,13 @@ export function createDevSpaceMcpServer(
     try {
       const result = await handler(call);
       isError = result.isError === true;
+
+      if (call.notice) {
+        // Shown once: delivered with this result, then cleared on the workspace.
+        await call.notice.take().catch(() => undefined);
+
+        return Object.assign({}, result, { content: [{ type: "text" as const, text: call.notice.text }, ...result.content] });
+      }
 
       return result;
     } finally {
@@ -179,6 +192,7 @@ export function createDevSpaceMcpServer(
         // Undefined fields are dropped from the JSON line.
         servedBy: call.servedBy,
         runner: call.runner,
+        waitingForMachine: call.waitingForMachine,
       });
 
       if (call.workspaceId && call.signals.some((signal) => signal.kind === "pull_request")) {
@@ -209,6 +223,7 @@ export function createDevSpaceMcpServer(
     }
 
     const { metadata, ownership } = routing;
+    noteNotice(call, stub, ownership.notice ?? null);
     let needsMachine = false;
     let computeMode: "ci" | "codespace" = "ci";
 
@@ -246,14 +261,51 @@ export function createDevSpaceMcpServer(
       }
     }
 
-    const result = await serveInCodespace(
-      { env, principal, workspaceId, stub, metadata, ownership },
-      request,
-    );
-
+    const outcome = await serveInCodespace({ env, principal, workspaceId, stub, metadata, ownership }, request);
     call.signals = signals;
 
-    return result;
+    // Something learned while waking (the Codespace was deleted, a sync-back was partial) is said now.
+    const after = await stub.getRouting(principal.organizationId);
+
+    if (after.ok) {
+      noteNotice(call, stub, after.ownership.notice ?? null);
+    }
+
+    if (outcome.kind === "edge") {
+      // A stop finished syncing the workspace back while this call waited: the edge serves it.
+      call.servedBy = "edge";
+
+      return null;
+    }
+
+    call.waitingForMachine = outcome.kind === "waiting";
+
+    return outcome.result;
+  };
+
+  /** Reads AGENTS.md from the Codespace that holds the workspace, without waking it. */
+  const agentsFromCodespace = async (metadata: WorkspaceMetadata, workspaceId: string): Promise<{ content: string | null } | { content: null; unavailable: true }> => {
+    const runner = runnerStubFor(env, metadata.userId, metadata.repo);
+    const status = await runner.getRunnerStatus();
+
+    if (!status.connected || !status.ownedWorkspaces.some((entry) => entry.workspaceId === workspaceId && entry.status === "owned")) {
+      return { content: null, unavailable: true };
+    }
+
+    const read = await runner.fileOp({ organizationId: principal.organizationId, workspaceId, operation: { op: "read", path: "AGENTS.md" } });
+
+    return { content: read.ok && read.body.kind === "read" ? read.body.content : null };
+  };
+
+  const noteNotice = (call: ToolCallRecord, stub: DurableObjectStub<WorkspaceDO>, notice: string | null): void => {
+    if (notice !== null) {
+      call.notice = {
+        text: notice,
+        take: async () => {
+          await stub.takeNotice({ organizationId: principal.organizationId, notice });
+        },
+      };
+    }
   };
 
   server.registerTool(
@@ -467,11 +519,27 @@ export function createDevSpaceMcpServer(
           });
         }
 
+        const routing = await stub.getRouting(principal.organizationId);
+        const owner = routing.ok ? routing.ownership.owner : "edge";
+
+        if (routing.ok) {
+          noteNotice(call, stub, routing.ownership.notice ?? null);
+        }
+
+        // In Codespace mode the Edge VFS line below is not true for this workspace: say nothing.
+        const codespaceMode =
+          owner !== "edge" || (codespacesEnabled(env) && (await loadComputeSettings(env, principal.organizationId, data.metadata.repo)).computeMode === "codespace");
+
         const lines: string[] = [
           `${data.resumed ? "Resumed" : "Opened"} workspace ${workspaceId} for ${data.metadata.repo}`,
           `Base: ${data.metadata.baseRef} (${data.metadata.baseSha.slice(0, 8)}) | Branch: ${data.metadata.branchName}`,
-          `Environment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with \`devspace verify [target]\`).`,
         ];
+
+        if (!codespaceMode) {
+          lines.push(
+            `Environment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with \`devspace verify [target]\`).`,
+          );
+        }
 
         if (data.topLevel.length > 0) {
           lines.push(`Top-level entries: ${data.topLevel.join(", ")}`);
@@ -485,8 +553,13 @@ export function createDevSpaceMcpServer(
           );
         }
 
-        if (data.agentsContent) {
-          lines.push("", "--- Loaded AGENTS.md ---", data.agentsContent.slice(0, 4000));
+        // AGENTS.md comes from the side that holds the files; the edge copy may be stale.
+        const agents = owner === "edge" ? { content: data.agentsContent } : await agentsFromCodespace(data.metadata, workspaceId);
+
+        if (agents.content) {
+          lines.push("", "--- Loaded AGENTS.md ---", agents.content.slice(0, 4000));
+        } else if ("unavailable" in agents) {
+          lines.push("", "(AGENTS.md is not shown: this workspace's files are in its stopped Codespace.)");
         }
 
         return {

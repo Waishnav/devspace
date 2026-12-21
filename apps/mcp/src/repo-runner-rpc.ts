@@ -161,6 +161,13 @@ export type HandoffOutRpcResult =
   | RpcErrorResult;
 
 /** `superseded`: the reply crossed a drop, a re-created workspace or a new claim, and was discarded. */
+/** What a stop did with one workspace; `reason` says why it is not back on the edge. */
+export interface StopOutcome {
+  readonly workspaceId: string;
+  readonly outcome: SyncBackOutcome;
+  readonly reason?: string | undefined;
+}
+
 export type SyncBackOutcome = "edge" | "needs_wake" | "gone" | "superseded";
 
 export interface StopRpcInput extends RunnerIdentity {
@@ -171,7 +178,7 @@ export type StopRpcResult =
   | {
       readonly ok: true;
       readonly stopped: boolean;
-      readonly workspaces: ReadonlyArray<{ readonly workspaceId: string; readonly outcome: SyncBackOutcome }>;
+      readonly workspaces: ReadonlyArray<StopOutcome>;
     }
   | RpcErrorResult;
 

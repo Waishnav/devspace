@@ -68,6 +68,8 @@ export type RoutingEvent =
       readonly servedBy?: "edge" | "codespace" | undefined;
       /** The (user, repository) runner's id when the workspace is in Codespace mode (see MachineEvent). */
       readonly runner?: string | undefined;
+      /** True when the reply only said the machine is coming up: nothing ran (counted as waiting). */
+      readonly waitingForMachine?: boolean | undefined;
     }
   | {
       readonly event: "verify.started";

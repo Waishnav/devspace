@@ -107,6 +107,7 @@ let rpcId = 0;
 
 interface ToolArgs {
   readonly workspace_id: string;
+  readonly repo?: string;
   readonly path?: string;
   readonly content?: string;
   readonly command?: string;
@@ -137,10 +138,20 @@ function api(method: string, path: string): Promise<Response> {
  */
 class Boot {
   runner: FakeRunner | null = null;
+  /** When GitHub finishes a stop that is under way (ShuttingDown becomes Shutdown); null: never. */
+  finishStopsAt: number | null = null;
 
   constructor(private readonly repo: string) {}
 
   async tick(): Promise<void> {
+    if (this.finishStopsAt !== null && Date.now() >= this.finishStopsAt) {
+      for (const codespace of github.live(this.repo)) {
+        if (codespace.state === "ShuttingDown") {
+          github.setState(codespace.name, "Shutdown");
+        }
+      }
+    }
+
     const starting = github.live(this.repo).find((codespace) => codespace.state === "Starting");
 
     if (!starting) {
@@ -148,7 +159,12 @@ class Boot {
     }
 
     github.setState(starting.name, "Available");
-    this.runner ??= new FakeRunner(starting.name, this.repo, user.codespaceToken);
+
+    // A new Codespace (after a delete) has its own, empty disk.
+    if (this.runner?.codespaceName !== starting.name) {
+      this.runner = new FakeRunner(starting.name, this.repo, user.codespaceToken);
+    }
+
     await this.runner.connect();
   }
 
@@ -418,5 +434,91 @@ describe("daily hours cap", () => {
       }),
       { numRuns: 40 },
     );
+  });
+});
+
+/** A workspace the Codespace holds: opened on the edge, then handed in by a machine command. */
+async function codespaceHeld(label: string): Promise<{ repo: string; workspaceId: string; boot: Boot }> {
+  serial += 1;
+  const repo = `qa/${label}-${serial}`;
+  const workspaceId = `ws_${label.replaceAll("-", "_")}_${serial}`;
+  const boot = new Boot(repo);
+  await setComputeMode(repo, "codespace");
+  await seedWorkspace(ORG, workspaceId, USER, repo);
+  await env.DB.prepare(
+    "INSERT INTO workspace (id, organization_id, user_id, repo_full_name, base_ref, base_sha, branch_name, status, dirty_files_count, created_at, updated_at) VALUES (?, ?, ?, ?, 'main', ?, ?, 'active', 0, 1, 1)",
+  )
+    .bind(workspaceId, ORG, USER, repo, "1111111111111111111111111111111111111111", `devspace/${workspaceId}`)
+    .run();
+  const handed = await boot.during(() => callTool("bash", { workspace_id: workspaceId, command: "write a.txt handed-in" }));
+  expect(handed.isError, handed.text).toBe(false);
+
+  return { repo, workspaceId, boot };
+}
+
+describe("what the model is told", () => {
+  it("a partial sync-back names the file and why, once, in the next tool result, and the status route keeps it", async () => {
+    const { repo, workspaceId, boot } = await codespaceHeld("partial");
+    boot.runner?.write(workspaceId, "big.bin", "x");
+    boot.runner?.skipPaths.add("big.bin");
+
+    const stopped = await runnerStub(USER, repo).stopNow({ userId: USER, repo, githubToken: "ghu_test_token" });
+    const entry = stopped.ok ? stopped.workspaces.find((item) => item.workspaceId === workspaceId) : undefined;
+    expect(entry?.outcome).toBe("needs_wake");
+    expect(entry?.reason).toContain("big.bin");
+
+    const status = await api("GET", `/api/workspaces/${workspaceId}/status`);
+    // SAFETY: the status route returns the ownership block.
+    const body = (await status.json()) as { ownership: { reason: string; unsynced: Array<{ path: string; reason: string }> } };
+    expect(body.ownership.reason).toContain("big.bin");
+    expect(body.ownership.unsynced.map((file) => file.path)).toEqual(["big.bin"]);
+
+    const first = await boot.during(() => callTool("read", { workspace_id: workspaceId, path: "a.txt" }));
+    expect(first.text).toContain("could not sync every change back: big.bin (larger than the 1 MiB file limit");
+    const second = await boot.during(() => callTool("read", { workspace_id: workspaceId, path: "a.txt" }));
+    expect(second.text).not.toContain("could not sync");
+  });
+
+  it("a Codespace deleted outside DevSpace: the next tool result says its changes since the last sync are gone, once", async () => {
+    const { repo, workspaceId, boot } = await codespaceHeld("deleted");
+    boot.runner?.write(workspaceId, "only-there.txt", "lost");
+    const name = github.live(repo)[0]?.name ?? "";
+    boot.runner?.disconnect();
+    github.codespaces.delete(name);
+
+    const next = await boot.during(() => callTool("bash", { workspace_id: workspaceId, command: "write c.txt after" }));
+    expect(next.text).toContain("deleted outside DevSpace");
+    expect(next.text).toContain("Last sync from it: never");
+    const after = await boot.during(() => callTool("read", { workspace_id: workspaceId, path: "c.txt" }));
+    expect(after.text).not.toContain("deleted outside DevSpace");
+    expect(after.text).toContain("| after");
+  });
+});
+
+describe("a start requested while GitHub is still stopping the Codespace", () => {
+  it("becomes a start within the same call once the stop finishes", async () => {
+    const { repo, workspaceId, boot } = await codespaceHeld("stopping");
+    await runnerStub(USER, repo).stopNow({ userId: USER, repo, githubToken: "ghu_test_token" });
+    boot.runner?.disconnect();
+    const name = github.live(repo)[0]?.name ?? "";
+    github.setState(name, "ShuttingDown");
+    // The call arrives mid-stop; GitHub finishes the stop half a second later.
+    boot.finishStopsAt = Date.now() + 500;
+
+    const result = await boot.during(() => callTool("bash", { workspace_id: workspaceId, command: "write d.txt ran" }));
+    expect(result.isError, result.text).toBe(false);
+    expect(result.text).toContain("ran: write d.txt ran");
+  }, 60_000);
+});
+
+describe("open_workspace in Codespace mode", () => {
+  it("does not claim an Edge VFS environment, and shows AGENTS.md from the side holding the files", async () => {
+    const { repo, workspaceId, boot } = await codespaceHeld("open");
+    boot.runner?.write(workspaceId, "AGENTS.md", "codespace agents\n");
+
+    const opened = await callTool("open_workspace", { repo, workspace_id: workspaceId });
+    expect(opened.isError, opened.text).toBe(false);
+    expect(opened.text).not.toContain("Cloudflare Edge VFS (no local node_modules");
+    expect(opened.text).toContain("codespace agents");
   });
 });

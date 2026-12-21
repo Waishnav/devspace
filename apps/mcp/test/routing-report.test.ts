@@ -131,7 +131,7 @@ function project(events: ReadonlyArray<ReportEvent>) {
 
   return {
     // Machine-on fields have their own test below; these streams carry no machine events.
-    workspaces: report.workspaces.map(({ byClass: _byClass, runner: _runner, machineOnActiveMs: _on, machineOnShare: _share, ...rest }) => rest),
+    workspaces: report.workspaces.map(({ byClass: _byClass, runner: _runner, machineOnActiveMs: _on, machineOnShare: _share, machineWaitMs: _wait, ...rest }) => rest),
     calls: report.overall.calls,
     medianCalls: report.overall.medianCallsBeforeFirstMachine,
     medianShare: report.overall.medianActiveShareBeforeFirstMachine,
@@ -199,5 +199,27 @@ describe("routing report", () => {
     // Overall: 20s of 80s active (ws_ci never had a machine).
     expect(report.overall.machineOnShare).toBe(0.25);
     expect(computeRoutingReport([]).overall.machineOnShare).toBeNull();
+  });
+  it("a command that waited for the machine counts once, and its waiting is reported as wait time", () => {
+    const t = (seconds: number) => new Date(Date.UTC(2026, 11, 22, 10, 0, seconds)).toISOString();
+
+    const lines = [
+      { timestamp: t(0), event: "tool.call", workspaceId: "ws_w", class: "edge", elapsedMs: 30 },
+      // Two "Waking..." replies (nothing ran), then the command itself.
+      { timestamp: t(20), event: "tool.call", workspaceId: "ws_w", class: "machine_needed", binary: "npm", waitingForMachine: true, elapsedMs: 20_000 },
+      { timestamp: t(41), event: "tool.call", workspaceId: "ws_w", class: "machine_needed", binary: "npm", waitingForMachine: true, elapsedMs: 20_000 },
+      { timestamp: t(45), event: "tool.call", workspaceId: "ws_w", class: "machine_needed", binary: "npm", elapsedMs: 3_000 },
+    ];
+
+    const report = computeRoutingReport(parseReportEvents(lines.map((line) => JSON.stringify(line)).join("\n")));
+    const ws = report.workspaces[0];
+
+    expect(ws?.calls).toBe(2);
+    expect(ws?.byClass.machine_needed).toBe(1);
+    expect(ws?.callsBeforeFirstMachine).toBe(1);
+    expect(ws?.machineWaitMs).toBe(40_000);
+    expect(report.overall.calls).toBe(2);
+    expect(report.overall.topMachineBinaries).toEqual([["npm", 1]]);
+    expect(report.overall.machineWaitMs).toBe(40_000);
   });
 });
