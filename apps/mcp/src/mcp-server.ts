@@ -176,8 +176,9 @@ export function createDevSpaceMcpServer(
         ...classifyCall(call.signals),
         isError,
         elapsedMs: Date.now() - startedAt,
-        ...(call.servedBy === undefined ? {} : { servedBy: call.servedBy }),
-        ...(call.runner === undefined ? {} : { runner: call.runner }),
+        // Undefined fields are dropped from the JSON line.
+        servedBy: call.servedBy,
+        runner: call.runner,
       });
 
       if (call.workspaceId && call.signals.some((signal) => signal.kind === "pull_request")) {
@@ -220,8 +221,8 @@ export function createDevSpaceMcpServer(
       }
     }
 
-    const shape = request.kind === "bash" ? { kind: "bash" as const, needsMachine } : request.kind === "show_changes" ? { kind: "show_changes" as const } : { kind: "file" as const };
-    const route = decideRoute({ owner: ownership.owner, computeMode, codespacesEnabled: codespacesEnabled(env), call: shape });
+    const routedCall = request.kind === "bash" ? { kind: "bash" as const, needsMachine } : request.kind === "show_changes" ? { kind: "show_changes" as const } : { kind: "file" as const };
+    const route = decideRoute({ owner: ownership.owner, computeMode, codespacesEnabled: codespacesEnabled(env), call: routedCall });
 
     if (ownership.owner !== "edge" || computeMode === "codespace") {
       call.runner = runnerTelemetryId(env, metadata.userId, metadata.repo);
@@ -236,8 +237,17 @@ export function createDevSpaceMcpServer(
     call.servedBy = "codespace";
     const signals: CallSignal[] = [];
 
+    // Classified by what the command needs, whether it ran or only woke the Codespace.
+    if (request.kind === "bash") {
+      const need = machineNeed(request.command);
+
+      if (need.needed) {
+        signals.push({ kind: "machine_needed", binary: need.binary });
+      }
+    }
+
     const result = await serveInCodespace(
-      { env, principal, workspaceId, stub, metadata, ownership, onSignal: (signal) => signals.push(signal) },
+      { env, principal, workspaceId, stub, metadata, ownership },
       request,
     );
 
@@ -730,6 +740,7 @@ export function createDevSpaceMcpServer(
         if (routed) {
           return routed;
         }
+
         const data = await stub.getDiff(principal.organizationId);
 
         if (!data.ok) {

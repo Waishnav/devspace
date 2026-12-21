@@ -13,7 +13,7 @@
   "exports": {
     "./bundle": {
       "types": "./bundle.d.ts",
-      "default": "./dist/devspace-runner.mjs"
+      "default": "./dist/devspace-runner.bundle.txt"
     }
   },
   "scripts": {

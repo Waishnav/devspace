@@ -313,6 +313,7 @@ app.get("/api/runner/ws", (c) => connectRunner(c.env, c.req.raw));
 // What a Codespace's devcontainer fetches to start the runner (runner-bootstrap.ts). Public: the
 // bundle and script carry no secret; the runner authenticates with its Codespace's own token.
 app.get(RUNNER_START_SCRIPT_PATH, (c) => c.body(runnerStartScript(c.env), 200, { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-store" }));
+
 app.get(RUNNER_BUNDLE_PATH, () => runnerBundleResponse());
 
 app.all("/api/auth/*", async (c) => {

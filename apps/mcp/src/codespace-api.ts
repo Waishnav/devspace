@@ -3,6 +3,7 @@ import { createDb, repoRunner, workspace } from "@devspace/db";
 import { createGitHubGateway } from "@devspace/github";
 import { and, eq, sql } from "drizzle-orm";
 import { Effect } from "effect";
+import { z } from "zod";
 import type { Context, Hono } from "hono";
 import { registerRepoRunnerRow, runnerStubFor } from "./codespace-routing.ts";
 import type { WorkerEnv } from "./env.ts";
@@ -14,6 +15,7 @@ import type { WorkspaceDO } from "./workspace-do.ts";
 import type { DestroyWorkspaceRpcResult } from "./workspace-rpc.ts";
 
 type ResolvePrincipal = (request: Request, env: WorkerEnv) => Promise<AuthenticatedPrincipal | null>;
+
 type AppContext = Context<{ Bindings: WorkerEnv }>;
 
 type Authorized =
@@ -93,18 +95,16 @@ async function knownWorkspaces(env: WorkerEnv, organizationId: string, userId: s
   return rows.map((row) => ({ organizationId, workspaceId: row.id }));
 }
 
+const DiscardBody = z.object({ discardCodespaceChanges: z.literal(true) });
+
 async function discardRequested(c: AppContext): Promise<boolean> {
   if (c.req.query("discardCodespaceChanges") === "true") {
     return true;
   }
 
-  try {
-    const body: unknown = await c.req.json();
+  const body = await c.req.json().catch(() => null);
 
-    return typeof body === "object" && body !== null && "discardCodespaceChanges" in body && body.discardCodespaceChanges === true;
-  } catch {
-    return false;
-  }
+  return DiscardBody.safeParse(body).success;
 }
 
 export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, resolvePrincipal: ResolvePrincipal): void {
@@ -183,7 +183,7 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
       repo,
       githubToken: principal.githubToken,
       ref,
-      ...(devcontainerPath === undefined ? {} : { devcontainerPath }),
+      devcontainerPath,
       machine: settings.codespaceMachine,
       idleMinutes: settings.codespaceIdleMinutes,
       retentionDays: settings.codespaceRetentionDays,

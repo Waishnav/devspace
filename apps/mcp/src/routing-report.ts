@@ -224,6 +224,7 @@ type Interval = readonly [number, number];
 function machineIntervals(ordered: ReadonlyArray<ReportEvent>, endOfLog: number): Map<string, Interval[]> {
   const open = new Map<string, number>();
   const intervals = new Map<string, Interval[]>();
+
   const close = (runner: string, end: number) => {
     const start = open.get(runner);
 
@@ -241,7 +242,7 @@ function machineIntervals(ordered: ReadonlyArray<ReportEvent>, endOfLog: number)
     }
   }
 
-  for (const runner of [...open.keys()]) {
+  for (const runner of open.keys()) {
     close(runner, endOfLog);
   }
 
@@ -289,6 +290,7 @@ export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): Routin
   }
 
   const endOfLog = ordered.at(-1)?.event.at ?? 0;
+
   const onIntervals = machineIntervals(
     ordered.map(({ event }) => event),
     endOfLog,

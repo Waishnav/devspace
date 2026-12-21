@@ -3,7 +3,7 @@
  * ports `pnpm dev:seed` chose, so a worktree never binds the primary
  * checkout's 7677/7678. Stops both servers when it receives SIGINT/SIGTERM.
  */
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createConnection } from "node:net";
 import { MCP_ROOT, WEB_ROOT, readQaState, runMain } from "./lib.ts";
 
@@ -64,6 +64,11 @@ async function main(): Promise<void> {
       throw new Error(`Port ${port} is already in use; this worktree's servers may already be running. Stop them first.`);
     }
   }
+
+  // The Worker serves the runner bundle to Codespaces as text; it must exist before wrangler bundles.
+  const built = spawnSync("pnpm", ["--filter", "@devspace/runner", "build"], { stdio: "inherit" });
+
+  if (built.status !== 0) throw new Error("Building @devspace/runner failed.");
 
   const mcpUrl = `http://127.0.0.1:${state.mcpPort}`;
   const appUrl = `http://127.0.0.1:${state.webPort}`;

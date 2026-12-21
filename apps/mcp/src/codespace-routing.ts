@@ -10,13 +10,13 @@ import {
   type WorkspaceMetadata,
 } from "@devspace/core";
 import { createDb, repoRunner } from "@devspace/db";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { WorkerEnv } from "./env.ts";
-import { machineNeed } from "./machine-commands.ts";
 import { getRepoSettings, repoKey } from "./repo-settings.ts";
 import type { RepoRunnerDO } from "./repo-runner-do.ts";
 import { buildRepoRunnerKey, type ExecRpcResult } from "./repo-runner-rpc.ts";
 import { ensureBootstrapRef } from "./runner-bootstrap.ts";
-import { logCostEvent, type CallSignal } from "./telemetry.ts";
+import { logCostEvent } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 import type { WorkspaceOwner, WorkspaceOwnership } from "./workspace-rpc.ts";
 
@@ -32,7 +32,8 @@ import type { WorkspaceOwner, WorkspaceOwnership } from "./workspace-rpc.ts";
  */
 export type Route = "edge" | "codespace" | "wake";
 
-export type CallShape =
+/** What a call needs, as far as routing is concerned. */
+export type RoutedCall =
   | { readonly kind: "file" }
   | { readonly kind: "show_changes" }
   | { readonly kind: "bash"; readonly needsMachine: boolean };
@@ -42,7 +43,7 @@ export interface RouteInput {
   readonly computeMode: ComputeMode;
   /** CODESPACES_ENABLED and no kill switch. */
   readonly codespacesEnabled: boolean;
-  readonly call: CallShape;
+  readonly call: RoutedCall;
 }
 
 /**
@@ -72,14 +73,14 @@ export function decideRoute(input: RouteInput): Route {
 
 /** The Worker's own bounded wait per tool call, safe under MCP host timeouts. */
 export const CALL_WAIT_MS = 20_000;
+
 /** Polls start fast (short commands) and back off, so a long command costs few RPCs. */
-const pollDelay = (attempt: number) => Math.min(2000, 250 * 2 ** attempt);
+const POLL_DELAYS_MS = [150, 250, 400, 600, 1000, 1500];
+const pollDelay = (attempt: number) => POLL_DELAYS_MS[attempt] ?? 2000;
 const MAX_TOOL_OUTPUT_BYTES = 64 * 1024;
 
-/** A tool result, shaped as the MCP SDK's CallToolResult. */
-export interface ToolText {
-  [key: string]: unknown;
-  isError?: boolean;
+/** A text-only MCP tool result. */
+export interface ToolText extends CallToolResult {
   content: Array<{ type: "text"; text: string }>;
 }
 
@@ -94,8 +95,6 @@ export interface RoutingContext {
   readonly stub: DurableObjectStub<WorkspaceDO>;
   readonly metadata: WorkspaceMetadata;
   readonly ownership: WorkspaceOwnership;
-  /** Reported back to the caller's routing telemetry. */
-  readonly onSignal: (signal: CallSignal) => void;
 }
 
 export function codespacesEnabled(env: WorkerEnv): boolean {
@@ -228,7 +227,7 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
       repo: metadata.repo,
       githubToken: principal.githubToken,
       ref,
-      ...(devcontainerPath === undefined ? {} : { devcontainerPath }),
+      devcontainerPath,
       machine: settings.codespaceMachine,
       idleMinutes: settings.codespaceIdleMinutes,
       retentionDays: settings.codespaceRetentionDays,
@@ -239,14 +238,14 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
       return { ok: false, result: text(started.error, true) };
     }
 
-    while (Date.now() < options.deadline) {
+    for (let attempt = 0; Date.now() < options.deadline; attempt += 1) {
       status = await runner.getRunnerStatus();
 
       if (status.connected) {
         break;
       }
 
-      await sleep(Math.min(1000, Math.max(0, options.deadline - Date.now())));
+      await sleep(Math.min(pollDelay(attempt), Math.max(0, options.deadline - Date.now())));
     }
 
     logCostEvent({
@@ -260,7 +259,10 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
 
     if (!status.connected) {
       const since = status.startRequestedAt === null ? null : Math.round((Date.now() - status.startRequestedAt) / 1000);
-      const expect = started.created ? "A new Codespace takes about 1 to 3 minutes" : "A stopped Codespace takes about 10 to 30 seconds to resume";
+
+      const expect = started.created
+        ? "A new Codespace takes about 1 to 3 minutes"
+        : "A new Codespace takes about 1 to 3 minutes, a stopped one about 10 to 30 seconds";
 
       return {
         ok: false,
@@ -329,15 +331,8 @@ export async function serveInCodespace(ctx: RoutingContext, call: CodespaceCall)
     case "write":
     case "edit":
       return fileOpResult(call, await woke.runner.fileOp({ ...ref, operation: toOperation(call) }));
-    case "bash": {
-      const need = machineNeed(call.command);
-
-      if (need.needed) {
-        ctx.onSignal({ kind: "machine_needed", binary: need.binary });
-      }
-
+    case "bash":
       return execInCodespace(woke.runner, ref, call.command, deadline);
-    }
     case "show_changes":
       return showChangesInCodespace(ctx, woke.runner, ref, deadline);
   }
@@ -436,6 +431,7 @@ function formatExec(collected: CollectedExec, startedAt: number): ToolText {
 
   const outcome = result.outcome;
   const exitCode = outcome?.exitCode ?? null;
+
   const ended =
     outcome === null
       ? ""
@@ -546,7 +542,13 @@ async function showChangesInCodespace(ctx: RoutingContext, runner: DurableObject
   );
 }
 
-export function diffStats(diff: string): { files: number; additions: number; deletions: number } {
+export interface DiffStats {
+  readonly files: number;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export function diffStats(diff: string): DiffStats {
   let files = 0;
   let additions = 0;
   let deletions = 0;

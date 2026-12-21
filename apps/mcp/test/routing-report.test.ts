@@ -178,6 +178,7 @@ describe("routing report", () => {
 
   it("machine-on share: the part of a workspace's active time while its runner's machine was on", () => {
     const t = (seconds: number) => new Date(Date.UTC(2026, 11, 22, 10, 0, seconds)).toISOString();
+
     const lines = [
       { timestamp: t(0), event: "tool.call", workspaceId: "ws_a", class: "edge", runner: "r1" },
       { timestamp: t(10), event: "machine.on", runner: "r1" },
@@ -188,6 +189,7 @@ describe("routing report", () => {
       { timestamp: t(0), event: "tool.call", workspaceId: "ws_ci", class: "edge" },
       { timestamp: t(40), event: "tool.call", workspaceId: "ws_ci", class: "edge" },
     ];
+
     const report = computeRoutingReport(parseReportEvents(lines.map((line) => JSON.stringify(line)).join("\n")));
     const a = report.workspaces.find((workspace) => workspace.workspaceId === "ws_a");
 
