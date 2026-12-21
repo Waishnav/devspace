@@ -466,7 +466,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       );
 
       if (!reply.ok && (reply.error.code === "not_found" || reply.error.code === "unknown_workspace")) {
-        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: 0, error: "The runner restarted and lost this command." };
+        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: 0, error: "The Codespace's connection to DevSpace restarted and this command's result was lost. Nothing was run twice; run it again if you still need it." };
         this.ctx.storage.sql.exec("UPDATE runner_execs SET finished_at = ?, outcome = ? WHERE exec_id = ? AND finished_at IS NULL", Date.now(), JSON.stringify(outcome), row.exec_id);
         const buffer = this.buffers.get(row.exec_id);
 
@@ -1234,7 +1234,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     if (state) {
       for (const row of this.ownedRows()) {
         await this.workspaceStub({ organizationId: row.organization_id, workspaceId: row.workspace_id })
-          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "Its Codespace was stopped because the runner inside it never connected." })
+          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "Its Codespace was stopped because DevSpace could not connect to it." })
           .catch(() => undefined);
       }
 
@@ -1255,8 +1255,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     return fail(
       503,
       stopped.ok || stopped.error.status === 409
-        ? `The Codespace ${name} was up for ${minutes} min but the DevSpace runner inside it never connected, so nothing could use it. DevSpace stopped it so it stops billing; the next command starts it again.`
-        : `The Codespace ${name} is up but the DevSpace runner inside it never connected, and GitHub refused to stop it (${stopped.error.message}). Stop it from the dashboard.`,
+        ? `The Codespace ${name} was up for ${minutes} min but DevSpace never connected to it, so nothing could use it. DevSpace stopped it so it stops billing; the next command starts it again.`
+        : `The Codespace ${name} is up but DevSpace never connected to it, and GitHub refused to stop it (${stopped.error.message}). Stop it from the dashboard.`,
     );
   }
 
@@ -1363,7 +1363,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         if (!worktree && !previous) {
           return fail(
             409,
-            "The edge holds a stale copy of this workspace and the Codespace worktree that owns it no longer exists. Destroying the Codespace with force releases the edge copy.",
+            "The Codespace copy of this workspace no longer exists, and the copy kept outside the Codespace is older. Delete the Codespace and confirm discarding its changes to continue from the older copy.",
           );
         }
 
@@ -1603,9 +1603,9 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         workspaces.push({ workspaceId: row.workspace_id, outcome: result.outcome, reason: reasonOf(result) });
       } else {
         await this.workspaceStub({ organizationId: row.organization_id, workspaceId: row.workspace_id })
-          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "The runner was not connected to sync back." })
+          .markNeedsWake({ organizationId: row.organization_id, userId: state.userId, repo: state.repo, reason: "DevSpace was not connected to the Codespace, so its changes could not be copied back." })
           .catch(() => undefined);
-        workspaces.push({ workspaceId: row.workspace_id, outcome: "needs_wake", reason: "The runner was not connected to sync back." });
+        workspaces.push({ workspaceId: row.workspace_id, outcome: "needs_wake", reason: "DevSpace was not connected to the Codespace, so its changes could not be copied back." });
       }
     }
 
@@ -1980,7 +1980,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         replay.outcome = stored;
       } else if (reply.error.code === "not_found") {
         // The runner restarted: the command is gone and is never run again.
-        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: Date.now() - row.started_at, error: "The runner restarted and lost this command." };
+        const outcome: ExecOutcome = { reason: "lost", exitCode: null, signal: null, durationMs: Date.now() - row.started_at, error: "The Codespace's connection to DevSpace restarted and this command's result was lost. Nothing was run twice; run it again if you still need it." };
         replay.outcome = outcome;
         this.ctx.storage.sql.exec("UPDATE runner_execs SET finished_at = ?, outcome = ? WHERE exec_id = ?", Date.now(), JSON.stringify(outcome), input.execId);
       } else {

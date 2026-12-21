@@ -318,8 +318,8 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
       const since = status.startRequestedAt === null ? null : Math.round((Date.now() - status.startRequestedAt) / 1000);
 
       const expect = started.created
-        ? "A new Codespace takes about 1 to 3 minutes"
-        : "A new Codespace takes about 1 to 3 minutes, a stopped one about 10 to 30 seconds";
+        ? "A new Codespace takes about 60 to 75 seconds"
+        : "A new Codespace takes about 60 to 75 seconds, a stopped one about 30 to 45 seconds";
 
       return waiting(
         [
