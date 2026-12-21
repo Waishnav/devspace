@@ -10,3 +10,6 @@ releases/
 .turbo/
 .wrangler/
 .tanstack/
+
+# QA evidence (screenshots, MCP transcripts); never commit
+/qa/

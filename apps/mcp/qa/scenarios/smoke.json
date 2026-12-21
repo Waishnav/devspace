@@ -1,0 +1,14 @@
+{
+  "name": "smoke",
+  "description": "List repositories, open a workspace on {{repo}} and read a file from it. Read-only.",
+  "vars": { "path": "README.md" },
+  "steps": [
+    { "tool": "list_repos", "args": { "limit": 50 } },
+    {
+      "tool": "open_workspace",
+      "args": { "repo": "{{repo}}", "task": "devspace-qa smoke" },
+      "expect": { "contains": ["workspace"] }
+    },
+    { "tool": "read", "args": { "workspace_id": "{{workspace_id}}", "path": "{{path}}" } }
+  ]
+}

@@ -32,6 +32,11 @@
       "migrations_dir": "../../packages/db/migrations"
     }
   ],
+  // Not inherited by named environments; every environment states it. Only
+  // production sets false, which strips the local QA bootstrap from the bundle.
+  "define": {
+    "__DEVSPACE_QA_BOOTSTRAP__": "true"
+  },
   "vars": {
     "APP_URL": "http://localhost:7678",
     "MCP_PUBLIC_URL": "http://localhost:7677",
@@ -41,6 +46,9 @@
   },
   "env": {
     "preview": {
+      "define": {
+        "__DEVSPACE_QA_BOOTSTRAP__": "true"
+      },
       "vars": {
         "APP_URL": "http://localhost:7678",
         "MCP_PUBLIC_URL": "http://localhost:7677",
@@ -50,6 +58,9 @@
       }
     },
     "production": {
+      "define": {
+        "__DEVSPACE_QA_BOOTSTRAP__": "false"
+      },
       "vars": {
         "APP_URL": "https://app.devspace.run",
         "MCP_PUBLIC_URL": "https://mcp.devspace.run",

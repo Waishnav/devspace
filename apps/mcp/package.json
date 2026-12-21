@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "wrangler dev --port 7677",
     "build": "wrangler deploy --dry-run --outdir dist",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p qa",
+    "test": "vitest run",
+    "check:qa-boundary": "node scripts/check-production-qa-boundary.mjs"
   },
   "dependencies": {
     "@cloudflare/computer": "catalog:",

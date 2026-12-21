@@ -13,7 +13,11 @@
     "build": "turbo run build --filter=./packages/* --filter=@devspace/mcp --filter=@devspace/web",
     "typecheck": "turbo run typecheck --filter=./packages/* --filter=@devspace/mcp --filter=@devspace/web",
     "test": "turbo run test --filter=./packages/* --filter=@devspace/mcp --filter=@devspace/web",
-    "lint": "oxlint packages apps/mcp apps/web"
+    "lint": "oxlint packages apps/mcp apps/web && pnpm --filter @devspace/mcp check:qa-boundary",
+    "dev:seed": "node apps/mcp/qa/dev-seed.ts",
+    "qa:dev": "node apps/mcp/qa/dev.ts",
+    "qa:browser": "node apps/mcp/qa/qa-browser.ts",
+    "qa:mcp": "node apps/mcp/qa/qa-mcp.ts"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.89.0",

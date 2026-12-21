@@ -1,6 +1,7 @@
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { type DevSpaceDb, member, organization, schema } from "./db-helpers.ts";
 import { betterAuth } from "better-auth";
+import { makeSignature } from "better-auth/crypto";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { z } from "zod";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
@@ -144,4 +145,45 @@ export async function verifyMcpAccessToken(
   } catch {
     return null;
   }
+}
+
+export interface IssuedSessionCookie {
+  readonly name: string;
+  readonly value: string;
+  readonly path: string;
+  readonly httpOnly: boolean;
+  readonly secure: boolean;
+  readonly sameSite: "Lax" | "Strict" | "None";
+  readonly expires: number | undefined;
+}
+
+/**
+ * Creates a Better Auth session for an existing user without a sign-in round
+ * trip and returns the signed session cookie a browser would hold. Callers must
+ * gate this themselves: whoever holds the cookie is that user.
+ */
+export async function issueSessionCookie(
+  auth: DevSpaceAuth,
+  input: { readonly userId: string; readonly activeOrganizationId?: string },
+): Promise<IssuedSessionCookie> {
+  const ctx = await auth.$context;
+
+  const session = await ctx.internalAdapter.createSession(
+    input.userId,
+    false,
+    input.activeOrganizationId ? { activeOrganizationId: input.activeOrganizationId } : undefined,
+  );
+
+  const { name, attributes } = ctx.authCookies.sessionToken;
+  const sameSite = String(attributes.sameSite ?? "lax").toLowerCase();
+
+  return {
+    name,
+    value: `${session.token}.${await makeSignature(session.token, ctx.secret)}`,
+    path: attributes.path ?? "/",
+    httpOnly: attributes.httpOnly ?? true,
+    secure: attributes.secure ?? false,
+    sameSite: sameSite === "strict" ? "Strict" : sameSite === "none" ? "None" : "Lax",
+    expires: attributes.maxAge ? Math.floor(Date.now() / 1000) + attributes.maxAge : undefined,
+  };
 }
