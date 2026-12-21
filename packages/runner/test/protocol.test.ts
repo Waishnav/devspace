@@ -62,6 +62,7 @@ const serverFrame: fc.Arbitrary<ServerToRunnerFrame> = fc.oneof(
   ),
   fc.record({ type: fc.constant("cancel" as const), execId: id }),
   fc.record({ type: fc.constant("handoff_out" as const), id, workspaceId: id }),
+  fc.record({ type: fc.constant("handoff_ack" as const), id, workspaceId: id, tree: sha }),
   fc.record({ type: fc.constant("shutdown" as const), reason: text }, { requiredKeys: ["type"] }),
   fc.constant({ type: "ping" as const }),
   fc.constant({ type: "pong" as const }),
@@ -85,10 +86,12 @@ const resultBody = fc.oneof(
     truncated: fc.boolean(),
   }),
   fc.record({ kind: fc.constant("exec_started" as const), execId: id, resumed: fc.boolean() }),
+  fc.record({ kind: fc.constant("handoff_ack" as const), workspaceId: id, released: fc.boolean() }),
   fc.record({
     kind: fc.constant("handoff_out" as const),
     workspaceId: id,
     baseSha: sha,
+    tree: sha,
     files: fc.array(fc.record({ path: text, change, content: fc.option(text, { nil: null }) })),
     skipped: fc.array(
       fc.record(

@@ -1,8 +1,10 @@
+import type { RepoRunnerDO } from "./repo-runner-do.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 
 export interface WorkerEnv {
   readonly DB: D1Database;
   readonly WORKSPACE_DO: DurableObjectNamespace<WorkspaceDO>;
+  readonly REPO_RUNNER_DO: DurableObjectNamespace<RepoRunnerDO>;
   readonly APP_URL: string;
   readonly MCP_PUBLIC_URL: string;
   readonly BETTER_AUTH_SECRET: string;
@@ -17,6 +19,8 @@ export interface WorkerEnv {
   readonly AUTONOMOUS_JOBS_ENABLED?: string;
   readonly DEVSPACE_KILL_SWITCH?: string;
   readonly DEVSPACE_VERIFY_ENABLED?: string;
+  /** Kill switch for Codespace mode: anything but "true" refuses to create, start or connect a Codespace. */
+  readonly CODESPACES_ENABLED?: string;
   readonly WORKSPACE_IDLE_TTL_MS?: string;
   readonly MAX_WORKSPACES_PER_ORG?: string;
   readonly MAX_VERIFY_RUNS_PER_ORG_PER_DAY?: string;

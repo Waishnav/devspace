@@ -34,6 +34,7 @@ export type CodespaceState =
 
 export interface Codespace {
   readonly name: string;
+  readonly displayName: string | null;
   readonly state: CodespaceState;
   readonly repoFullName: string;
   readonly ref: string | null;
@@ -50,6 +51,8 @@ export interface CreateRepoCodespaceInput {
   readonly repo: string;
   readonly ref: string;
   readonly devcontainerPath?: string;
+  /** Marks the Codespace as DevSpace's, so it can be found again among the user's own (max 48 chars). */
+  readonly displayName?: string;
   readonly machine: string;
   readonly idleTimeoutMinutes: number;
   readonly retentionPeriodMinutes: number;
@@ -75,6 +78,7 @@ export interface CodespacesClient {
 // The subset of GitHub's codespace payload DevSpace reads.
 interface GitHubCodespace {
   readonly name: string;
+  readonly display_name?: string | null;
   readonly state: string;
   readonly repository: { readonly full_name: string };
   readonly git_status?: { readonly ref?: string };
@@ -90,6 +94,7 @@ interface GitHubCodespace {
 function toCodespace(data: GitHubCodespace): Codespace {
   return {
     name: data.name,
+    displayName: data.display_name ?? null,
     // SAFETY: GitHub documents `state` as this closed enum.
     state: data.state as CodespaceState,
     repoFullName: data.repository.full_name,
@@ -245,6 +250,7 @@ export function createCodespacesClient(token: string): CodespacesClient {
           retention_period_minutes: input.retentionPeriodMinutes,
           // Undefined fields are dropped from the JSON body, so GitHub picks the default devcontainer.
           devcontainer_path: input.devcontainerPath,
+          display_name: input.displayName,
         });
 
         return toCodespace(response.data);

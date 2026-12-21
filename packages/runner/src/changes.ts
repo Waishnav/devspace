@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   MAX_HANDOFF_BYTES,
   MAX_HANDOFF_FILES,
+  MAX_SKIPPED_REPORTED,
   MAX_WORKSPACE_FILE_BYTES,
   type HandoffOutFile,
   type SkippedFile,
@@ -338,5 +339,6 @@ export async function captureChanges(snapshot: SnapshotInput, baselineTree: stri
 
   skipped.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
 
-  return { files: result, skipped, totalBytes, tree };
+  // The list is bounded by the protocol; a non-empty list is all the edge needs to stay needs_wake.
+  return { files: result, skipped: skipped.slice(0, MAX_SKIPPED_REPORTED), totalBytes, tree };
 }

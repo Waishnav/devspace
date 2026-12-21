@@ -33,6 +33,8 @@ type Op =
   | { kind: "delete"; path: string }
   | { kind: "big"; fill: string }
   | { kind: "out" }
+  /** The edge acknowledges the last report's tree (it took everything that report carried). */
+  | { kind: "ack" }
   | { kind: "in"; dirty: Dirty };
 
 // The edge's dirty files at a wake: a write or deletion per path, or untouched.
@@ -48,6 +50,7 @@ const op: fc.Arbitrary<Op> = fc.oneof(
   // A file over the per-file ceiling forces a partial handoff_out.
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("big" as const), fill: fc.constantFrom("x", "y") }) },
   { weight: 2, arbitrary: fc.constant({ kind: "out" as const }) },
+  { weight: 2, arbitrary: fc.constant({ kind: "ack" as const }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("in" as const), dirty: dirtyFiles }) },
 );
 
@@ -79,7 +82,11 @@ class Model {
   files: Files = new Map(Object.entries(BASE));
   edgePaths = new Set<string>();
   atWake: Files = new Map();
+  /** What the edge confirmed it holds: the handed-in view, or the last acknowledged report. */
   synced: Files = new Map();
+  /** The last report, if it was complete and is still waiting for its acknowledgement. */
+  reported: Files | null = null;
+  lastTree: string | null = null;
 
   view(edgePaths = this.edgePaths): Files {
     return new Map([...this.files].filter(([file]) => !file.startsWith("ignored/") || edgePaths.has(file)));
@@ -106,6 +113,7 @@ class Model {
     this.edgePaths = new Set(Object.keys(dirty));
     this.atWake = this.view();
     this.synced = this.atWake;
+    this.reported = null;
   }
 }
 
@@ -168,8 +176,26 @@ describe("handoff model law", () => {
               expect(out.files).toEqual(expected.filter((change) => !tooBig(change)));
               expect(out.skipped.map((skip) => skip.path)).toEqual(expected.filter(tooBig).map((change) => change.path));
 
-              // Only a complete handoff tells the edge what the worktree holds.
-              if (out.skipped.length === 0) model.synced = model.view();
+              // Reporting alone never makes the worktree synced: only the edge's acknowledgement does.
+              model.reported = out.skipped.length === 0 ? model.view() : null;
+              model.lastTree = out.tree;
+              break;
+            }
+
+            case "ack": {
+              if (model.lastTree === null) break;
+
+              const released = await pool.acknowledge(workspaceId, model.lastTree);
+
+              // Only the last complete report can be acknowledged, and only once. Changes made
+              // after it stay unsynced because `synced` is the reported view, not the current one.
+              expect(released).toBe(model.reported !== null);
+
+              if (model.reported !== null) {
+                model.synced = model.reported;
+                model.reported = null;
+              }
+
               break;
             }
 

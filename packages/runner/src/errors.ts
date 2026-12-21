@@ -1,4 +1,4 @@
-import type { RunnerErrorBody, RunnerErrorCode } from "@devspace/core";
+import { MAX_ERROR_MESSAGE_CHARS, type RunnerErrorBody, type RunnerErrorCode } from "@devspace/core";
 import { ContainmentError } from "./paths.ts";
 import { GitError } from "./git.ts";
 
@@ -14,6 +14,12 @@ export class RunnerError extends Error {
 
 /** Maps a failure to the protocol's error body. Callers normalize caught values to Error first. */
 export function toProtocolError(error: Error): RunnerErrorBody {
+  const body = classify(error);
+
+  return { code: body.code, message: body.message.slice(0, MAX_ERROR_MESSAGE_CHARS) };
+}
+
+function classify(error: Error): RunnerErrorBody {
   if (error instanceof RunnerError) {
     return { code: error.code, message: error.message };
   }

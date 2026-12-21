@@ -14,7 +14,8 @@ export type ConfigResult = { readonly ok: true; readonly config: RunnerConfig } 
 /**
  * Reads configuration from the environment. `CODESPACE_NAME` and
  * `GITHUB_REPOSITORY` are set by GitHub inside every Codespace;
- * `DEVSPACE_RUNNER_TOKEN` arrives as a Codespaces user secret.
+ * `DEVSPACE_RUNNER_TOKEN` is the Codespace's own `GITHUB_TOKEN`, which DevSpace
+ * checks against GitHub; no secret is provisioned.
  */
 export function readConfig(env: NodeJS.ProcessEnv, cwd: string): ConfigResult {
   const errors: string[] = [];

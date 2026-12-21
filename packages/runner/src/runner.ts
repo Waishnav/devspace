@@ -313,6 +313,21 @@ export class Runner {
 
           return { kind: "handoff_out", workspaceId: frame.workspaceId, ...result };
         });
+      case "discard_worktree":
+        return this.respond(frame.id, async () => {
+          await this.execs.killWorkspace(frame.workspaceId);
+          const removed = await pool.discard(frame.workspaceId);
+          this.options.logger.info("runner.discard_worktree", { workspaceId: frame.workspaceId, removed });
+
+          return { kind: "discard_worktree", workspaceId: frame.workspaceId, removed };
+        });
+      case "handoff_ack":
+        return this.respond(frame.id, async () => {
+          const released = await pool.acknowledge(frame.workspaceId, frame.tree);
+          this.options.logger.info("runner.handoff_ack", { workspaceId: frame.workspaceId, released });
+
+          return { kind: "handoff_ack", workspaceId: frame.workspaceId, released };
+        });
       case "file_op":
         return this.respond(frame.id, async () => {
           const worktree = pool.require(frame.workspaceId);
@@ -333,8 +348,15 @@ export class Runner {
           return;
         }
 
-        pool.touch(frame.workspaceId);
         const resumed = this.execs.knows(frame.execId);
+
+        if (frame.resumeOnly && !resumed) {
+          this.send({ type: "result", id: frame.id, ok: false, error: { code: "not_found", message: `Unknown exec "${frame.execId}".` } });
+
+          return;
+        }
+
+        pool.touch(frame.workspaceId);
         // The acknowledgement goes out before any output or result frame.
         this.send({ type: "result", id: frame.id, ok: true, body: { kind: "exec_started", execId: frame.execId, resumed } });
         this.execs.start({

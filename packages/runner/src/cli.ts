@@ -9,7 +9,7 @@ Serves DevSpace workspaces from inside a GitHub Codespace. Dials out to
 DevSpace over a WebSocket; it never listens on a port.
 
 Environment:
-  DEVSPACE_RUNNER_TOKEN         runner credential (Codespaces user secret)
+  DEVSPACE_RUNNER_TOKEN         runner credential: the Codespace's own $GITHUB_TOKEN
   CODESPACE_NAME                set by GitHub
   GITHUB_REPOSITORY             set by GitHub (owner/name)
   DEVSPACE_RUNNER_URL           default wss://mcp.devspace.run/api/runner/ws

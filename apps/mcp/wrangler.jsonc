@@ -15,6 +15,10 @@
       {
         "name": "WORKSPACE_DO",
         "class_name": "WorkspaceDO"
+      },
+      {
+        "name": "REPO_RUNNER_DO",
+        "class_name": "RepoRunnerDO"
       }
     ]
   },
@@ -22,6 +26,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["WorkspaceDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["RepoRunnerDO"]
     }
   ],
   "d1_databases": [
@@ -42,7 +50,8 @@
     "MCP_PUBLIC_URL": "http://localhost:7677",
     "AUTONOMOUS_JOBS_ENABLED": "false",
     "DEVSPACE_KILL_SWITCH": "false",
-    "DEVSPACE_VERIFY_ENABLED": "true"
+    "DEVSPACE_VERIFY_ENABLED": "true",
+    "CODESPACES_ENABLED": "false"
   },
   "env": {
     "preview": {
@@ -54,7 +63,8 @@
         "MCP_PUBLIC_URL": "http://localhost:7677",
         "AUTONOMOUS_JOBS_ENABLED": "false",
         "DEVSPACE_KILL_SWITCH": "false",
-        "DEVSPACE_VERIFY_ENABLED": "true"
+        "DEVSPACE_VERIFY_ENABLED": "true",
+        "CODESPACES_ENABLED": "false"
       }
     },
     "production": {
@@ -66,7 +76,8 @@
         "MCP_PUBLIC_URL": "https://mcp.devspace.run",
         "AUTONOMOUS_JOBS_ENABLED": "true",
         "DEVSPACE_KILL_SWITCH": "false",
-        "DEVSPACE_VERIFY_ENABLED": "true"
+        "DEVSPACE_VERIFY_ENABLED": "true",
+        "CODESPACES_ENABLED": "true"
       }
     }
   }

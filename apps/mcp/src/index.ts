@@ -28,10 +28,13 @@ import {
   patchRepoSettings,
   repoKey,
 } from "./repo-settings.ts";
+import { connectRunner } from "./runner-auth.ts";
 import { constantTimeSecretEquals } from "./secrets.ts";
 import { cleanupShadowBranch } from "./shadow-branch.ts";
 import { logCostEvent } from "./telemetry.ts";
 import { buildWorkspaceDoName } from "./workspace-rpc.ts";
+
+export { RepoRunnerDO } from "./repo-runner-do.ts";
 
 export { WorkspaceDO } from "./workspace-do.ts";
 
@@ -301,6 +304,9 @@ app.get("/.well-known/oauth-authorization-server", (c) => {
     scopes_supported: ["openid", "profile", "email", "offline_access", "mcp:read", "mcp:write"],
   });
 });
+
+// devspace-runner dials in from a Codespace; authentication happens on the upgrade.
+app.get("/api/runner/ws", (c) => connectRunner(c.env, c.req.raw));
 
 app.all("/api/auth/*", async (c) => {
   const auth = buildAuth(c.env);

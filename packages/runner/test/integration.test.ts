@@ -112,6 +112,10 @@ describe("devspace-runner end to end", () => {
     expect(replayed.data).toContain("ci=true token=unset");
     await server.next((frame): frame is Extract<RunnerToServerFrame, { type: "exec_result" }> => frame.type === "exec_result" && frame.execId === "exec-1");
 
+    // A resume-only request for a command this process never ran fails instead of starting it.
+    const unknown = await server.request({ type: "exec_request", id: "x-3", execId: "exec-unknown", workspaceId: "ws-1", command: "touch never-run.txt", resumeOnly: true });
+    expect(unknown).toMatchObject({ ok: false, error: { code: "not_found" } });
+
     const out = ok(await server.request({ type: "handoff_out", id: "h-out", workspaceId: "ws-1" }), "handoff_out");
     expect(out.skipped).toEqual([]);
     expect(out.baseSha).toBe(repo.sha);
@@ -121,6 +125,12 @@ describe("devspace-runner end to end", () => {
       { path: "exec.txt", change: "added", content: "made by exec\n" },
       { path: "src/gen.ts", change: "added", content: "gen\n" },
     ]);
+
+    // The report alone does not make the worktree synced; the edge's acknowledgement does.
+    const stale = ok(await server.request({ type: "handoff_ack", id: "h-ack-0", workspaceId: "ws-1", tree: "0".repeat(40) }), "handoff_ack");
+    expect(stale.released).toBe(false);
+    const ack = ok(await server.request({ type: "handoff_ack", id: "h-ack", workspaceId: "ws-1", tree: out.tree }), "handoff_ack");
+    expect(ack.released).toBe(true);
 
     // The connection is disposable: after a drop the runner reconnects and reports its worktrees.
     server.dropConnection();

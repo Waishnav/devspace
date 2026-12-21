@@ -2,7 +2,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import {
   DEFAULT_EXEC_TIMEOUT_MS,
+  MAX_ERROR_MESSAGE_CHARS,
   MAX_EXEC_BUFFERED_BYTES,
+  MAX_EXEC_OUTPUT_CHUNK_BYTES,
   MAX_EXEC_TIMEOUT_MS,
   type ExecEndReason,
   type RunnerToServerFrame,
@@ -212,7 +214,22 @@ export class ExecManager {
    * the wait ends.
    */
   async killAll(): Promise<void> {
-    const running = [...this.records.values()].filter((record) => record.result === null);
+    await this.killWhere(() => true);
+  }
+
+  /** Like killAll, for the commands of one workspace; they are then forgotten. */
+  async killWorkspace(workspaceId: string): Promise<void> {
+    await this.killWhere((record) => record.workspaceId === workspaceId);
+
+    for (const [execId, record] of this.records) {
+      if (record.workspaceId === workspaceId) {
+        this.records.delete(execId);
+      }
+    }
+  }
+
+  private async killWhere(selected: (record: ExecRecord) => boolean): Promise<void> {
+    const running = [...this.records.values()].filter((record) => record.result === null && selected(record));
 
     for (const record of running) {
       this.kill(record, "cancelled");
@@ -253,6 +270,13 @@ export class ExecManager {
   }
 
   private append(record: ExecRecord, stream: "stdout" | "stderr", data: string): void {
+    // Every exec_output frame stays within the protocol's chunk bound.
+    for (const piece of splitUtf8(data, MAX_EXEC_OUTPUT_CHUNK_BYTES)) {
+      this.appendChunk(record, stream, piece);
+    }
+  }
+
+  private appendChunk(record: ExecRecord, stream: "stdout" | "stderr", data: string): void {
     if (data.length === 0) {
       return;
     }
@@ -308,7 +332,7 @@ export class ExecManager {
     };
 
     if (error !== undefined) {
-      result.error = error;
+      result.error = error.slice(0, MAX_ERROR_MESSAGE_CHARS);
     }
 
     record.result = result;
@@ -354,4 +378,34 @@ export class ExecManager {
       }
     }
   }
+}
+
+/** Splits text into pieces of at most `maxBytes` UTF-8 bytes, never inside a character. */
+export function splitUtf8(text: string, maxBytes: number): string[] {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return [text];
+  }
+
+  const pieces: string[] = [];
+  let start = 0;
+  let bytes = 0;
+
+  for (let index = 0; index < text.length; ) {
+    const code = text.codePointAt(index) ?? 0;
+    const width = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    const units = code >= 0x10000 ? 2 : 1;
+
+    if (bytes + width > maxBytes) {
+      pieces.push(text.slice(start, index));
+      start = index;
+      bytes = 0;
+    }
+
+    bytes += width;
+    index += units;
+  }
+
+  pieces.push(text.slice(start));
+
+  return pieces;
 }

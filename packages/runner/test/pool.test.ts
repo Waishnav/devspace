@@ -9,10 +9,11 @@ import { makeRepo } from "./helpers.ts";
 
 const MAX = 3;
 
-type Step = { kind: "in" | "write" | "out"; id: number };
+// `out` is a report the edge acknowledges; `report` is one it never acknowledges.
+type Step = { kind: "in" | "write" | "out" | "report"; id: number };
 
 const step: fc.Arbitrary<Step> = fc.record({
-  kind: fc.constantFrom("in" as const, "write" as const, "out" as const),
+  kind: fc.constantFrom("in" as const, "write" as const, "out" as const, "report" as const),
   id: fc.integer({ min: 0, max: 5 }),
 });
 
@@ -25,8 +26,8 @@ describe("worktree pool law", () => {
         const repo = makeRepo({ "file.txt": "base\n" });
         const pool = await WorktreePool.open(repo.dir, { maxWorktrees: MAX, now: () => ++clock });
         const prefix = "ws-";
-        // Model: workspace -> { lastUsed, unsynced content or null }.
-        const model = new Map<string, { lastUsed: number; dirty: string | null }>();
+        // Model: workspace -> { lastUsed, unsynced content or null, whether the edge took it back }.
+        const model = new Map<string, { lastUsed: number; dirty: string | null; released: boolean }>();
 
         for (const { kind, id } of steps) {
           const workspaceId = `${prefix}${id}`;
@@ -38,7 +39,8 @@ describe("worktree pool law", () => {
 
             expect(result instanceof RunnerError && result.code).toBe("unsynced_changes");
           } else if (kind === "in") {
-            const evictable = [...model.entries()].filter(([key, value]) => key !== workspaceId && value.dirty === null);
+            // Only a worktree the edge acknowledged taking back, unchanged since, may be evicted.
+            const evictable = [...model.entries()].filter(([key, value]) => key !== workspaceId && value.dirty === null && value.released);
             const full = !entry && model.size >= MAX;
             const result = await pool.handoffIn({ workspaceId, baseSha: repo.sha, files: [] }).catch((error: Error) => error);
 
@@ -57,15 +59,20 @@ describe("worktree pool law", () => {
               }
             }
 
-            model.set(workspaceId, { lastUsed: clock, dirty: null });
+            model.set(workspaceId, { lastUsed: clock, dirty: null, released: false });
           } else if (entry && kind === "write") {
             const content = `change ${clock}\n`;
             pool.touch(workspaceId);
             await runFileOperation(pool.require(workspaceId), { op: "write", path: "file.txt", content });
-            model.set(workspaceId, { lastUsed: clock, dirty: content });
+            model.set(workspaceId, { lastUsed: clock, dirty: content, released: entry.released });
           } else if (entry && kind === "out") {
+            const out = await pool.handoffOut(workspaceId);
+            expect(await pool.acknowledge(workspaceId, out.tree)).toBe(true);
+            model.set(workspaceId, { lastUsed: clock, dirty: null, released: true });
+          } else if (entry && kind === "report") {
+            // Reported but never acknowledged: nothing changes.
             await pool.handoffOut(workspaceId);
-            model.set(workspaceId, { lastUsed: clock, dirty: null });
+            model.set(workspaceId, { ...entry, lastUsed: clock });
           }
 
           // The pool holds exactly the model's workspaces, and every unsynced change is still on disk.
@@ -83,7 +90,11 @@ describe("worktree pool law", () => {
 
         repo.cleanup();
       }),
-      { numRuns: 15 },
+      {
+        numRuns: 15,
+        // A full pool whose only clean worktree was reported but never acknowledged: nothing may be evicted.
+        examples: [[[{ kind: "in", id: 0 }, { kind: "in", id: 1 }, { kind: "in", id: 2 }, { kind: "report", id: 0 }, { kind: "in", id: 3 }]]],
+      },
     );
   }, 180_000);
 });
