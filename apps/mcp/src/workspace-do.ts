@@ -35,6 +35,8 @@ import { eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { Bash, defineCommand, type Command, type IFileSystem } from "just-bash";
 import type { WorkerEnv } from "./env.ts";
+import { unsupportedGitForm } from "./git-guidance.ts";
+import { runRg } from "./rg-shim.ts";
 import { logCostEvent } from "./telemetry.ts";
 import type {
   DestroyWorkspaceRpcResult,
@@ -74,19 +76,6 @@ const GIT_WORKTREE_MUTATING_SUBCOMMANDS = new Set([
 
 const GIT_BRANCH_MUTATING_SUBCOMMANDS = new Set(["checkout", "switch", "branch", "init", "clone"]);
 
-const RG_TYPE_GLOBS = new Map<string, string>([
-  ["ts", "**/*.{ts,tsx,mts,cts}"],
-  ["js", "**/*.{js,jsx,mjs,cjs}"],
-  ["py", "**/*.py"],
-  ["rs", "**/*.rs"],
-  ["go", "**/*.go"],
-  ["md", "**/*.md"],
-  ["json", "**/*.json"],
-  ["css", "**/*.css"],
-  ["html", "**/*.html"],
-  ["yaml", "**/*.{yml,yaml}"],
-]);
-
 type DirtyBaselineRow = {
   readonly path: string;
   readonly existed: number;
@@ -121,6 +110,14 @@ function toWorkspaceRelativePath(fullPath: string): string | null {
   }
 
   return relPath;
+}
+
+/**
+ * just-bash carries stdin as a latin1 byte string. Its `decodeBytesToUtf8` is
+ * missing from the worker bundle, so decode here.
+ */
+function utf8FromLatin1Bytes(latin1: string): string {
+  return new TextDecoder().decode(Uint8Array.from(latin1, (char) => char.charCodeAt(0)));
 }
 
 function utf8ByteLength(text: string): number {
@@ -678,6 +675,17 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     const rawGitCmd = defineGitCommand(computer);
 
     const gitCommand = defineCommand("git", async (args, bashCtx) => {
+      const guidance = await unsupportedGitForm(args, {
+        repo: meta.repo,
+        baseRef: meta.baseRef,
+        baseSha: meta.baseSha,
+        isPath: (arg) => this.fsExists(arg.startsWith("/") ? arg : `${bashCtx.cwd}/${arg}`),
+      });
+
+      if (guidance) {
+        return { stdout: "", stderr: `${guidance}\n`, exitCode: 1 };
+      }
+
       const subcommand = args[0] ?? "";
 
       if (GIT_BRANCH_MUTATING_SUBCOMMANDS.has(subcommand)) {
@@ -736,115 +744,20 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       return execResult;
     });
 
-    const rgCommand = defineCommand("rg", async (args) => {
-      let ignoreCase = false;
-      let filesOnly = false;
-      let listFiles = false;
-      let fixedStrings = false;
-      let includeGlob: string | undefined;
-      const positionals: string[] = [];
+    const rgCommand = defineCommand("rg", (args, bashCtx) =>
+      runRg(
+        {
+          kind: async (path) => {
+            const stat = await this.fsStatOrNull(path);
 
-      for (let index = 0; index < args.length; index += 1) {
-        const arg = args[index] ?? "";
-
-        if (arg === "-i" || arg === "--ignore-case") {
-          ignoreCase = true;
-        } else if (arg === "-l" || arg === "--files-with-matches") {
-          filesOnly = true;
-        } else if (arg === "--files") {
-          listFiles = true;
-        } else if (arg === "-F" || arg === "--fixed-strings") {
-          fixedStrings = true;
-        } else if (arg === "-n" || arg === "--line-number" || arg === "--no-heading") {
-          continue;
-        } else if ((arg === "-g" || arg === "--glob") && index + 1 < args.length) {
-          includeGlob = args[index + 1];
-          index += 1;
-        } else if ((arg === "-t" || arg === "--type") && index + 1 < args.length) {
-          const typeName = args[index + 1] ?? "";
-          includeGlob = RG_TYPE_GLOBS.get(typeName) ?? `**/*.${typeName}`;
-          index += 1;
-        } else if (!arg.startsWith("-")) {
-          positionals.push(arg);
-        }
-      }
-
-      if (listFiles) {
-        const prefix = positionals[0]?.replace(/^\.\/?/, "").replace(/\/+$/, "") ?? "";
-        const searchRoot = prefix.length > 0 ? `${WORKSPACE_DIR}/${prefix}` : WORKSPACE_DIR;
-        const listed = await computer.fs.ls(searchRoot);
-        const matched: string[] = [];
-
-        for (const fullPath of listed) {
-          const rel = toWorkspaceRelativePath(fullPath);
-
-          if (!rel) {
-            continue;
-          }
-
-          matched.push(rel);
-
-          if (matched.length >= MAX_HYDRATED_FILES) {
-            break;
-          }
-        }
-
-        matched.sort();
-
-        return { stdout: matched.length > 0 ? `${matched.join("\n")}\n` : "", stderr: "", exitCode: 0 };
-      }
-
-      const pattern = positionals[0];
-
-      if (!pattern) {
-        return { stdout: "", stderr: "Usage: rg [options] <pattern> [path]\n", exitCode: 2 };
-      }
-
-      const pathFilter = positionals[1]?.replace(/^\.\/?/, "").replace(/\/+$/, "") ?? "";
-      const searchRoot = pathFilter.length > 0 ? `${WORKSPACE_DIR}/${pathFilter}` : WORKSPACE_DIR;
-
-      if (!(await this.fsExists(searchRoot))) {
-        return { stdout: "", stderr: `rg: ${pathFilter}: No such file or directory\n`, exitCode: 2 };
-      }
-
-      try {
-        const grepMatches = await computer.fs.grep(pattern, searchRoot, {
-          ignoreCase,
-          regex: !fixedStrings,
-          limit: MAX_RG_MATCHES,
-          include: includeGlob,
-          exclude: [".git", ".git/**"],
-        });
-
-        const outputLines: string[] = [];
-        const seenFiles = new Set<string>();
-
-        for (const match of grepMatches) {
-          const relPath = toWorkspaceRelativePath(match.path) ?? match.path.replace(/^\/+/, "");
-
-          if (filesOnly) {
-            if (!seenFiles.has(relPath)) {
-              seenFiles.add(relPath);
-              outputLines.push(relPath);
-            }
-
-            continue;
-          }
-
-          outputLines.push(`${relPath}:${match.line}:${match.text}`);
-        }
-
-        return {
-          stdout: outputLines.length > 0 ? `${outputLines.join("\n")}\n` : "",
-          stderr: "",
-          exitCode: outputLines.length > 0 ? 0 : 1,
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-
-        return { stdout: "", stderr: `rg: ${message}\n`, exitCode: 2 };
-      }
-    });
+            return stat === null ? null : stat.isDirectory ? "dir" : "file";
+          },
+          grep: (pattern, path, options) => computer.fs.grep(pattern, path, options),
+          find: (directory, pattern, exclude, limit) => computer.fs.find(directory, pattern, { exclude, limit }),
+        },
+        { args, cwd: bashCtx.cwd, stdin: utf8FromLatin1Bytes(String(bashCtx.stdin)), maxMatches: MAX_RG_MATCHES },
+      ),
+    );
 
     const nlCommand = defineCommand("nl", async (args, bashCtx) => {
       const fileArgs: string[] = [];

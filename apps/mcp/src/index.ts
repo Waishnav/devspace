@@ -230,16 +230,40 @@ if (typeof __DEVSPACE_QA_BOOTSTRAP__ !== "undefined" && __DEVSPACE_QA_BOOTSTRAP_
   });
 }
 
-app.use(
-  "*",
-  cors({
-    origin: (origin) => origin || "*",
-    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowHeaders: ["Content-Type", "Authorization", "Mcp-Session-Id", "MCP-Protocol-Version"],
-    exposeHeaders: ["Mcp-Session-Id"],
-    credentials: true,
-  }),
-);
+// Credentialed (cookie) CORS is for the dashboard origin only. MCP hosts reach
+// /mcp and the OAuth endpoints server-to-server, which CORS does not affect; a
+// browser-based MCP client from any origin gets anonymous access to just those.
+const CORS_BASE = {
+  allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowHeaders: ["Content-Type", "Authorization", "Mcp-Session-Id", "MCP-Protocol-Version"],
+  exposeHeaders: ["Mcp-Session-Id"],
+};
+
+const anonymousCors = cors({ ...CORS_BASE, origin: "*" });
+
+const ANONYMOUS_CORS_PATHS = new Set([
+  "/mcp",
+  "/health",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-authorization-server",
+  "/api/auth/oauth2/token",
+  "/api/auth/oauth2/register",
+  "/api/auth/jwks",
+]);
+
+app.use("*", async (c, next) => {
+  const appOrigin = new URL(c.env.APP_URL).origin;
+
+  if (c.req.header("origin") === appOrigin) {
+    return cors({ ...CORS_BASE, origin: appOrigin, credentials: true })(c, next);
+  }
+
+  if (ANONYMOUS_CORS_PATHS.has(c.req.path)) {
+    return anonymousCors(c, next);
+  }
+
+  return next();
+});
 
 app.get("/health", (c) =>
   c.json({
