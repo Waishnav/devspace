@@ -8,6 +8,8 @@ import {
 import { createGitClient } from "@cloudflare/computer/git";
 import {
   ALARM_RESCHEDULE_MIN_DELTA_MS,
+  MAX_HANDOFF_BYTES,
+  MAX_HANDOFF_FILES,
   DEFAULT_WORKSPACE_IDLE_TTL_MS,
   DEVSPACE_SETUP_SKILL_CONTENT,
   HEAVY_BINARY_NAMES,
@@ -43,7 +45,17 @@ import { unsupportedGitForm } from "./git-guidance.ts";
 import { runRg } from "./rg-shim.ts";
 import { logCostEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import type {
+  ApplyHandoffOutRpcInput,
+  ApplyHandoffOutRpcResult,
+  ClaimForCodespaceRpcInput,
   DestroyWorkspaceRpcResult,
+  HandoffInFile,
+  HandoffParty,
+  HandoffSkippedFile,
+  OwnershipChangeRpcInput,
+  OwnershipRpcResult,
+  PrepareHandoffInRpcResult,
+  WorkspaceOwnership,
   DiffRpcResult,
   EditFileRpcInput,
   EditFileRpcResult,
@@ -370,6 +382,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     };
 
     this.persistMetadata(updated);
+    this.noteEdgeMutation();
     await this.scheduleIdleExpiryIfEnabled(nextExpiresAtMs);
 
     return updated;
@@ -1331,6 +1344,12 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         return auth;
       }
 
+      const ownerRefusal = this.refuseUnlessEdgeOwned();
+
+      if (ownerRefusal) {
+        return ownerRefusal;
+      }
+
       const byteLength = utf8ByteLength(input.content);
 
       if (byteLength > MAX_WORKSPACE_FILE_BYTES) {
@@ -1380,6 +1399,12 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       if ("ok" in auth) {
         return auth;
+      }
+
+      const ownerRefusal = this.refuseUnlessEdgeOwned();
+
+      if (ownerRefusal) {
+        return ownerRefusal;
       }
 
       const normalizedExit = Effect.runSyncExit(normalizeWorkspacePath(input.path));
@@ -1448,6 +1473,12 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       if ("ok" in auth) {
         return auth;
+      }
+
+      const ownerRefusal = this.refuseUnlessEdgeOwned();
+
+      if (ownerRefusal) {
+        return ownerRefusal;
       }
 
       let mutated = false;
@@ -1553,6 +1584,13 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       return auth;
     }
 
+    // Verifying the edge copy while the Codespace owns newer files would report on stale code.
+    const ownerRefusal = this.refuseUnlessEdgeOwned();
+
+    if (ownerRefusal) {
+      return ownerRefusal;
+    }
+
     const { diff, dirtyContents } = await this.computeDiffSummary(auth);
 
     if (diff.files.length > MAX_VERIFY_DIRTY_FILES) {
@@ -1605,6 +1643,397 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     });
 
     return { ok: true, deleted: true, repo: meta.repo, userId: meta.userId };
+  }
+
+  // -------------------------------------------------------------------------
+  // Ownership handoff (Codespace mode)
+  //
+  // "The awake side owns the files": while a Codespace holds the workspace the
+  // edge refuses writes, so the two copies can never both accept changes.
+  // Only RepoRunnerDO calls these; WorkspaceDO never calls RepoRunnerDO.
+  //
+  // `devspace_meta.ownership` holds the marker. `devspace_handoff_baselines`
+  // holds, for each path a sync-back has touched since the Codespace claimed the
+  // workspace, the edge content from before that sync-back. A later sync-back
+  // that no longer reports the path (the Codespace reverted it) restores it, so
+  // the edge always equals "handed-in state + the latest report", even after a
+  // partial sync-back.
+  // -------------------------------------------------------------------------
+
+  private ensureHandoffSchema(): void {
+    // Created lazily (and cheaply re-checked): workspaces opened before Codespace mode have no such table.
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS devspace_handoff_baselines (
+        path TEXT PRIMARY KEY NOT NULL,
+        existed INTEGER NOT NULL,
+        content TEXT
+      )
+    `);
+  }
+
+  /** Null when this workspace never took part in a handoff, so plain edge edits stay one write. */
+  private loadOwnershipRow(): WorkspaceOwnership | null {
+    if (!this.loadExistingMetadata()) {
+      return null;
+    }
+
+    const row = this.ctx.storage.sql
+      .exec<{ readonly value: string }>("SELECT value FROM devspace_meta WHERE key = 'ownership'")
+      .toArray()[0];
+
+    // SAFETY: devspace_meta.ownership is written exclusively by persistOwnership.
+    return row ? (JSON.parse(row.value) as WorkspaceOwnership) : null;
+  }
+
+  private loadOwnership(): WorkspaceOwnership {
+    return this.loadOwnershipRow() ?? { owner: "edge", syncedAt: null, version: 0, syncedVersion: null, reason: null };
+  }
+
+  private persistOwnership(ownership: WorkspaceOwnership): void {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO devspace_meta (key, value) VALUES ('ownership', ?)",
+      JSON.stringify(ownership),
+    );
+  }
+
+  /** Every edge mutation moves the version, so a handoff prepared before it cannot be claimed. */
+  private noteEdgeMutation(): void {
+    const row = this.loadOwnershipRow();
+
+    if (row) {
+      this.persistOwnership({ ...row, version: row.version + 1 });
+    }
+  }
+
+  private refuseUnlessEdgeOwned(): RpcErrorResult | null {
+    const { owner } = this.loadOwnership();
+
+    if (owner === "edge") {
+      return null;
+    }
+
+    return {
+      ok: false,
+      status: 409,
+      error:
+        owner === "needs_wake"
+          ? "Workspace files are held by its Codespace, which stopped before syncing every change back. Wake the Codespace to continue; the edge refuses writes so no change is lost."
+          : "Workspace files are held by its running Codespace. The edge refuses writes while the Codespace owns them, so the two copies cannot diverge.",
+    };
+  }
+
+  private requireHandoffParty(party: HandoffParty): WorkspaceMetadata | RpcErrorResult {
+    const auth = this.requireAuthorizedMetadata(party.organizationId);
+
+    if ("ok" in auth) {
+      return auth;
+    }
+
+    // A Codespace belongs to one GitHub user and repository; only that pair may hold this workspace.
+    if (auth.userId !== party.userId || auth.repo.toLowerCase() !== party.repo.toLowerCase()) {
+      return { ok: false, status: 403, error: "Forbidden: workspace belongs to a different user or repository." };
+    }
+
+    return auth;
+  }
+
+  private nextOwnership(current: WorkspaceOwnership, patch: Partial<WorkspaceOwnership>): WorkspaceOwnership {
+    return { ...current, reason: null, ...patch, version: current.version + 1 };
+  }
+
+  private async writeEdgeFile(relPath: string, content: string | null): Promise<void> {
+    const fullPath = `${WORKSPACE_DIR}/${relPath}`;
+    const computer = this.getComputer();
+
+    await this.captureBaselineIfFirstTouch(relPath);
+
+    if (content === null) {
+      await computer.fs.rm(fullPath, { force: true });
+
+      return;
+    }
+
+    const parentDir = fullPath.slice(0, fullPath.lastIndexOf("/"));
+
+    if (parentDir.length > 0) {
+      await computer.fs.mkdir(parentDir, { recursive: true });
+    }
+
+    await computer.fs.writeFile(fullPath, content);
+  }
+
+  private async readEdgeFileOrNull(relPath: string): Promise<string | null> {
+    const fullPath = `${WORKSPACE_DIR}/${relPath}`;
+    const stat = await this.fsStatOrNull(fullPath);
+
+    return stat && stat.isFile ? this.getComputer().fs.readFile(fullPath, "utf8") : null;
+  }
+
+  public async getOwnership(organizationId: string): Promise<OwnershipRpcResult> {
+    const auth = this.requireAuthorizedMetadata(organizationId);
+
+    if ("ok" in auth) {
+      return auth;
+    }
+
+    return { ok: true, ownership: this.loadOwnership() };
+  }
+
+  /** The handoff-in payload: `baseSha` plus every dirty file (null content for deletions). Changes nothing but the marker's existence. */
+  public async prepareHandoffIn(party: HandoffParty): Promise<PrepareHandoffInRpcResult> {
+    return this.runSerializedMutation(async () => {
+      const auth = this.requireHandoffParty(party);
+
+      if ("ok" in auth) {
+        return auth;
+      }
+
+      if (auth.baseSha.length === 0) {
+        return { ok: false, status: 409, error: "Workspace has no base commit to hand off from." };
+      }
+
+      // From here on every edge edit moves the version, which the claim checks.
+      let ownership = this.loadOwnershipRow();
+
+      if (!ownership) {
+        ownership = this.loadOwnership();
+        this.persistOwnership(ownership);
+      }
+
+      const { diff, dirtyContents } = await this.computeDiffSummary(auth);
+      const files: HandoffInFile[] = [];
+      let totalBytes = 0;
+
+      for (const file of diff.files) {
+        const content = file.kind === "deleted" ? null : (dirtyContents.get(file.path) ?? null);
+        totalBytes += content === null ? 0 : utf8ByteLength(content);
+        files.push({ path: file.path, content });
+      }
+
+      return {
+        ok: true,
+        ownership,
+        baseSha: auth.baseSha,
+        files,
+        totalBytes,
+        edgeChangedSinceSync: ownership.syncedVersion !== null && ownership.syncedVersion !== ownership.version,
+      };
+    });
+  }
+
+  public async claimForCodespace(input: ClaimForCodespaceRpcInput): Promise<OwnershipRpcResult> {
+    return this.runSerializedMutation(async () => {
+      const auth = this.requireHandoffParty(input);
+
+      if ("ok" in auth) {
+        return auth;
+      }
+
+      const current = this.loadOwnership();
+
+      if (current.version !== input.expectedVersion) {
+        return { ok: false, status: 409, error: "Workspace changed during the handoff; prepare it again." };
+      }
+
+      if (input.mode === "fresh" && current.owner !== "edge") {
+        // Handing edge files in over a worktree that owns newer changes would lose them.
+        return { ok: false, status: 409, error: `Workspace is owned by "${current.owner}"; resume on the Codespace worktree instead.` };
+      }
+
+      if (input.mode === "fresh") {
+        this.ensureHandoffSchema();
+        this.ctx.storage.sql.exec("DELETE FROM devspace_handoff_baselines");
+      }
+
+      const ownership = this.nextOwnership(current, { owner: "codespace" });
+      this.persistOwnership(ownership);
+
+      return { ok: true, ownership };
+    });
+  }
+
+  /**
+   * Applies a runner's `handoff_out` under the Edge VFS ceilings. Only a report with
+   * nothing skipped returns the workspace to the edge; anything else leaves it
+   * `needs_wake` and keeps whatever did fit, so no change is dropped silently.
+   */
+  public async applyHandoffOut(input: ApplyHandoffOutRpcInput): Promise<ApplyHandoffOutRpcResult> {
+    return this.runSerializedMutation(async () => {
+      const auth = this.requireHandoffParty(input);
+
+      if ("ok" in auth) {
+        return auth;
+      }
+
+      const current = this.loadOwnership();
+
+      if (current.owner === "edge") {
+        // The edge may have accepted writes since; a late or repeated report must not overwrite them.
+        return { ok: false, status: 409, error: "The edge owns this workspace; the sync-back is stale and was not applied." };
+      }
+
+      this.ensureHandoffSchema();
+      const skipped: HandoffSkippedFile[] = input.skipped.map((file) => ({ path: file.path, reason: file.reason }));
+      const reported = new Set<string>(input.skipped.map((file) => file.path));
+      const accepted: Array<{ readonly path: string; readonly content: string | null }> = [];
+      let totalBytes = 0;
+
+      if (input.baseSha !== auth.baseSha) {
+        skipped.push({ path: ".", reason: "base_mismatch" });
+      } else {
+        for (const [index, file] of input.files.entries()) {
+          const normalized = Effect.runSyncExit(normalizeWorkspacePath(file.path));
+
+          if (normalized._tag === "Failure") {
+            skipped.push({ path: file.path, reason: "invalid_path" });
+            continue;
+          }
+
+          const path = normalized.value;
+          reported.add(path);
+          const content = file.change === "deleted" ? null : (file.content ?? "");
+          const bytes = content === null ? 0 : utf8ByteLength(content);
+
+          if (index >= MAX_HANDOFF_FILES) {
+            skipped.push({ path, reason: "too_many_files" });
+          } else if (bytes > MAX_WORKSPACE_FILE_BYTES) {
+            skipped.push({ path, reason: "file_too_large" });
+          } else if (totalBytes + bytes > MAX_HANDOFF_BYTES) {
+            skipped.push({ path, reason: "handoff_too_large" });
+          } else {
+            totalBytes += bytes;
+            accepted.push({ path, content });
+          }
+        }
+      }
+
+      let applied = 0;
+
+      if (input.baseSha === auth.baseSha) {
+        // A path an earlier sync-back changed that this report no longer mentions was
+        // reverted in the Codespace: put the handed-in content back.
+        const touched = this.ctx.storage.sql
+          .exec<{ readonly path: string; readonly existed: number; readonly content: string | null }>(
+            "SELECT path, existed, content FROM devspace_handoff_baselines",
+          )
+          .toArray();
+
+        for (const row of touched) {
+          if (reported.has(row.path)) {
+            continue;
+          }
+
+          try {
+            await this.writeEdgeFile(row.path, row.existed === 1 ? (row.content ?? "") : null);
+            this.ctx.storage.sql.exec("DELETE FROM devspace_handoff_baselines WHERE path = ?", row.path);
+          } catch (err) {
+            skipped.push({ path: row.path, reason: err instanceof Error ? err.message : String(err) });
+          }
+        }
+
+        for (const file of accepted) {
+          try {
+            const before = await this.readEdgeFileOrNull(file.path);
+            this.ctx.storage.sql.exec(
+              "INSERT OR IGNORE INTO devspace_handoff_baselines (path, existed, content) VALUES (?, ?, ?)",
+              file.path,
+              before === null ? 0 : 1,
+              before,
+            );
+            await this.writeEdgeFile(file.path, file.content);
+            applied += 1;
+          } catch (err) {
+            // The dirty-file ceiling or a single-file limit: keep the Codespace authoritative.
+            skipped.push({ path: file.path, reason: err instanceof Error ? err.message : String(err) });
+          }
+        }
+      }
+
+      // The marker moves last: a crash before this line leaves the Codespace owner and the report replayable.
+      await this.touchWorkspaceActivity(auth);
+      const afterTouch = this.loadOwnership();
+      let ownership: WorkspaceOwnership;
+
+      if (skipped.length === 0) {
+        this.ctx.storage.sql.exec("DELETE FROM devspace_handoff_baselines");
+        const nextVersion = afterTouch.version + 1;
+        ownership = this.nextOwnership(afterTouch, {
+          owner: "edge",
+          syncedAt: new Date().toISOString(),
+          syncedVersion: nextVersion,
+        });
+      } else {
+        ownership = this.nextOwnership(afterTouch, {
+          owner: "needs_wake",
+          reason: `Partial sync-back: ${skipped.length} change(s) were not carried to the edge.`,
+        });
+      }
+
+      this.persistOwnership(ownership);
+
+      logCostEvent({
+        event: "workspace.handoff_out.applied",
+        objectId: this.ctx.id.toString(),
+        organizationId: input.organizationId,
+        origin: "rpc",
+        dirtyFiles: applied,
+        rowsWritten: applied,
+        terminalReason: ownership.owner,
+      });
+
+      return { ok: true, ownership, applied, skipped };
+    });
+  }
+
+  /** The Codespace stopped (or is about to) without a complete sync-back: its disk holds the only copy. */
+  public async markNeedsWake(input: OwnershipChangeRpcInput): Promise<OwnershipRpcResult> {
+    return this.runSerializedMutation(async () => {
+      const auth = this.requireHandoffParty(input);
+
+      if ("ok" in auth) {
+        return auth;
+      }
+
+      const current = this.loadOwnership();
+
+      if (current.owner === "edge") {
+        return { ok: true, ownership: current };
+      }
+
+      const ownership = this.nextOwnership(current, { owner: "needs_wake", reason: input.reason });
+      this.persistOwnership(ownership);
+
+      return { ok: true, ownership };
+    });
+  }
+
+  /**
+   * The Codespace and its worktree are gone (deleted or rebuilt on the user's say-so):
+   * the edge becomes the owner with whatever it holds. Never called while the worktree exists.
+   */
+  public async releaseToEdge(input: OwnershipChangeRpcInput): Promise<OwnershipRpcResult> {
+    return this.runSerializedMutation(async () => {
+      const auth = this.requireHandoffParty(input);
+
+      if ("ok" in auth) {
+        return auth;
+      }
+
+      const current = this.loadOwnership();
+
+      if (current.owner === "edge") {
+        return { ok: true, ownership: current };
+      }
+
+      this.ensureHandoffSchema();
+      this.ctx.storage.sql.exec("DELETE FROM devspace_handoff_baselines");
+      const ownership = this.nextOwnership(current, { owner: "edge", reason: input.reason });
+      this.persistOwnership(ownership);
+
+      return { ok: true, ownership };
+    });
   }
 
   public override async alarm(): Promise<void> {

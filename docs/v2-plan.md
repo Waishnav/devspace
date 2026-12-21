@@ -172,14 +172,14 @@ GitHub Codespaces has REST APIs for `create`, `list`, `start`, `stop`, and `dele
 
 1. **`devspace-runner` (`packages/runner`):**
    - Started automatically via `postStartCommand` in `.devcontainer/devspace/devcontainer.json` (authored by `devspace-setup`, or bootstrapped with a default devcontainer config).
-   - Reads `DEVSPACE_RUNNER_TOKEN` (provisioned once via GitHub Codespaces User Secrets API: `GET /user/codespaces/secrets/public-key` + `PUT /user/codespaces/secrets/DEVSPACE_RUNNER_TOKEN`) plus GitHub's built-in `CODESPACE_NAME` and `GITHUB_REPOSITORY` env vars.
-   - Dials **outbound** to `wss://mcp.devspace.run/api/runner/ws`, authenticating with `DEVSPACE_RUNNER_TOKEN` + `CODESPACE_NAME`.
+   - Started with `DEVSPACE_RUNNER_TOKEN=$GITHUB_TOKEN`: the token GitHub already puts in every Codespace (verified live: it answers `GET /user` for the Codespace's owner). Nothing is provisioned or stored. It also reads GitHub's built-in `CODESPACE_NAME` and `GITHUB_REPOSITORY`.
+   - Dials **outbound** to `wss://mcp.devspace.run/api/runner/ws` with that token + `X-Codespace-Name`. The Worker resolves the token to a GitHub user (`GET /user`), maps it to a DevSpace user through the stored sign-in account, and uses that user's own app token to `GET /user/codespaces/{name}`, which proves ownership and names the repository (`apps/mcp/src/runner-auth.ts`).
    - Maintains isolated per-workspace Git worktrees inside the single Codespace (`.devspace/worktrees/<workspace_id>`, max 10, LRU pruned after sync-back) sharing the global pnpm/cargo/uv store. Real sessions reached 8 concurrent worktrees on one repo.
    - Serves file operations (`read`, `write`, `edit`, `list`, `grep`) and `exec` against the workspace's worktree, with `CI=true` and process-group kill on timeout or cancel.
 2. **`RepoRunnerDO` (`apps/mcp/src/repo-runner-do.ts`):**
-   - Keyed by `${organizationId}:${userId}:${repoFullName}` (strictly 1 DO and at most 1 Codespace per `(user, repo)`).
+   - Keyed by `${userId}:${repoFullName lowercased}` (strictly 1 DO and at most 1 Codespace per `(user, repo)`). A Codespace belongs to a GitHub user and repository, not to an organization; tenant checks stay in `WorkspaceDO`.
    - Uses Cloudflare's **WebSocket Hibernation API** (`this.ctx.acceptWebSocket(server)` + `ws.serializeAttachment(...)`) so an idle connected Codespace incurs **$0 DO duration**.
-   - Exposes typed RPC methods: `ensureWarm(input)`, `handoffIn(input)`, `exec(input)`, `pollExec(execId)`, `fileOp(input)`, `handoffOut(workspaceId)`, `getRunnerStatus()`, `stopNow()`, `rebuild()`, `destroyCodespace()`.
+   - Exposes typed RPC methods: `ensureStarted(input)`, `getRunnerStatus()`, `handoffIn(input)`, `fileOp(input)`, `exec(input)`, `pollExec(input)`, `cancelExec(input)`, `handoffOut(input)`, `stopNow()`, `rebuild()`, `destroyCodespace()`.
    - Enforces a single-flight `startingPromise` lock so concurrent calls never create duplicate Codespaces, and checks `GET /repos/{owner}/{repo}/codespaces` before creating a new one.
    - Returns `{ status: "running", execId }` when cold start + command exceeds the ~20-second MCP wait window, so the agent resumes with `devspace exec --resume <execId>`.
 3. **Budgets (sized from observed usage):**

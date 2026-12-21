@@ -112,6 +112,10 @@ describe("devspace-runner end to end", () => {
     expect(replayed.data).toContain("ci=true token=unset");
     await server.next((frame): frame is Extract<RunnerToServerFrame, { type: "exec_result" }> => frame.type === "exec_result" && frame.execId === "exec-1");
 
+    // A resume-only request for a command this process never ran fails instead of starting it.
+    const unknown = await server.request({ type: "exec_request", id: "x-3", execId: "exec-unknown", workspaceId: "ws-1", command: "touch never-run.txt", resumeOnly: true });
+    expect(unknown).toMatchObject({ ok: false, error: { code: "not_found" } });
+
     const out = ok(await server.request({ type: "handoff_out", id: "h-out", workspaceId: "ws-1" }), "handoff_out");
     expect(out.skipped).toEqual([]);
     expect(out.baseSha).toBe(repo.sha);

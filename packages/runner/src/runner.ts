@@ -333,8 +333,15 @@ export class Runner {
           return;
         }
 
-        pool.touch(frame.workspaceId);
         const resumed = this.execs.knows(frame.execId);
+
+        if (frame.resumeOnly && !resumed) {
+          this.send({ type: "result", id: frame.id, ok: false, error: { code: "not_found", message: `Unknown exec "${frame.execId}".` } });
+
+          return;
+        }
+
+        pool.touch(frame.workspaceId);
         // The acknowledgement goes out before any output or result frame.
         this.send({ type: "result", id: frame.id, ok: true, body: { kind: "exec_started", execId: frame.execId, resumed } });
         this.execs.start({

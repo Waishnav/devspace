@@ -139,6 +139,12 @@ export const ExecRequestFrame = z.object({
   command: z.string().min(1).max(64 * 1024),
   timeoutMs: z.number().int().min(1).max(MAX_EXEC_TIMEOUT_MS).optional(),
   fromOffset: z.number().int().min(0).optional(),
+  /**
+   * Only resume: an `execId` the runner does not know fails with `not_found`
+   * instead of starting. The server sets it when it lost track of a command
+   * (hibernation, a runner restart), so a resume can never run it a second time.
+   */
+  resumeOnly: z.boolean().optional(),
 });
 
 export const CancelFrame = z.object({

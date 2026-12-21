@@ -6,7 +6,7 @@ import type {
 } from "@devspace/core";
 import type { CallSignal } from "./telemetry.ts";
 
-export type RpcErrorStatus = 400 | 403 | 404 | 409 | 413 | 500 | 503;
+export type RpcErrorStatus = 400 | 403 | 404 | 409 | 413 | 429 | 500 | 503;
 
 export interface RpcErrorResult {
   readonly ok: false;
@@ -165,3 +165,92 @@ export type DestroyWorkspaceRpcResult =
 export function buildWorkspaceDoName(organizationId: string, workspaceId: string): string {
   return `${organizationId}:${workspaceId}`;
 }
+
+// ---------------------------------------------------------------------------
+// Ownership handoff (Codespace mode). Called only by RepoRunnerDO.
+// ---------------------------------------------------------------------------
+
+/**
+ * Who holds the authoritative copy of the workspace's files:
+ * - `edge`: the Edge VFS; it accepts writes.
+ * - `codespace`: the runner's worktree; the edge refuses writes.
+ * - `needs_wake`: the Codespace holds changes the edge does not have (a sync-back
+ *   was missed or partial). The edge still refuses writes; the next call wakes the
+ *   Codespace and resumes on its worktree, never handing edge files in over it.
+ */
+export type WorkspaceOwner = "edge" | "codespace" | "needs_wake";
+
+export interface WorkspaceOwnership {
+  readonly owner: WorkspaceOwner;
+  /** When the edge last received a complete sync-back. */
+  readonly syncedAt: string | null;
+  /** Bumped by every edge mutation and every ownership change; guards the handoff. */
+  readonly version: number;
+  /** `version` right after the last complete sync-back. */
+  readonly syncedVersion: number | null;
+  readonly reason: string | null;
+}
+
+/** Identifies the runner side: tenant checks stay in WorkspaceDO. */
+export interface HandoffParty {
+  readonly organizationId: string;
+  readonly userId: string;
+  readonly repo: string;
+}
+
+export interface HandoffInFile {
+  readonly path: string;
+  /** Null means the file is deleted on the edge. */
+  readonly content: string | null;
+}
+
+export type PrepareHandoffInRpcResult =
+  | {
+      readonly ok: true;
+      readonly ownership: WorkspaceOwnership;
+      readonly baseSha: string;
+      readonly files: ReadonlyArray<HandoffInFile>;
+      readonly totalBytes: number;
+      /** True when the edge accepted writes after its last complete sync-back. */
+      readonly edgeChangedSinceSync: boolean;
+    }
+  | RpcErrorResult;
+
+export interface ClaimForCodespaceRpcInput extends HandoffParty {
+  /** `ownership.version` from prepareHandoffIn; the claim fails if the edge changed since. */
+  readonly expectedVersion: number;
+  /** `fresh`: the edge files were just handed in. `resume`: the worktree already holds the workspace. */
+  readonly mode: "fresh" | "resume";
+}
+
+export interface ApplyHandoffOutRpcInput extends HandoffParty {
+  readonly baseSha: string;
+  readonly files: ReadonlyArray<{ readonly path: string; readonly change: "added" | "modified" | "deleted"; readonly content: string | null }>;
+  readonly skipped: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
+}
+
+export interface HandoffSkippedFile {
+  readonly path: string;
+  readonly reason: string;
+}
+
+export type ApplyHandoffOutRpcResult =
+  | {
+      readonly ok: true;
+      readonly ownership: WorkspaceOwnership;
+      readonly applied: number;
+      /** Reported by the runner or refused here; any entry leaves the workspace `needs_wake`. */
+      readonly skipped: ReadonlyArray<HandoffSkippedFile>;
+    }
+  | RpcErrorResult;
+
+export interface OwnershipChangeRpcInput extends HandoffParty {
+  readonly reason: string;
+}
+
+export type OwnershipRpcResult =
+  | {
+      readonly ok: true;
+      readonly ownership: WorkspaceOwnership;
+    }
+  | RpcErrorResult;

@@ -22,7 +22,7 @@ beyond Node 22.19+ and `git` 2.42+ (older git ignores `GIT_ATTR_SOURCE`, so
 ## Run
 
 ```sh
-DEVSPACE_RUNNER_TOKEN=... \
+DEVSPACE_RUNNER_TOKEN=$GITHUB_TOKEN \
 CODESPACE_NAME=... GITHUB_REPOSITORY=owner/name \
 node devspace-runner.mjs
 ```
