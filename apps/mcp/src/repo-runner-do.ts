@@ -244,6 +244,13 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         outcome TEXT
       );
     `);
+
+    // Tables created before claim_id existed: CREATE TABLE IF NOT EXISTS leaves them as they were.
+    const columns = ctx.storage.sql.exec<{ readonly name: string }>("PRAGMA table_info(runner_workspaces)").toArray();
+
+    if (!columns.some((column) => column.name === "claim_id")) {
+      ctx.storage.sql.exec("ALTER TABLE runner_workspaces ADD COLUMN claim_id TEXT");
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -463,3 +463,22 @@ describe("idle alarm while booting", () => {
     expect((await stub.getRunnerStatus()).idleStopAt).toBeNull();
   });
 });
+
+describe("storage written by an older version", () => {
+  it("an object whose runner_workspaces table predates claim_id keeps serving, with its rows", async () => {
+    const user = await seedUser(github, "user_old_schema", 141);
+    const stub = runnerStub(user.userId, REPO);
+    await stub.getRunnerStatus();
+    await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => {
+      state.storage.sql.exec("DROP TABLE runner_workspaces");
+      state.storage.sql.exec(
+        "CREATE TABLE runner_workspaces (workspace_id TEXT PRIMARY KEY NOT NULL, organization_id TEXT NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+      );
+      state.storage.sql.exec("INSERT INTO runner_workspaces VALUES ('ws_old', ?, 'owned', 1)", ORG);
+    });
+    await evictDurableObject(stub);
+
+    const status = await stub.getRunnerStatus();
+    expect(status.ownedWorkspaces.map((entry) => entry.workspaceId)).toEqual(["ws_old"]);
+  });
+});
