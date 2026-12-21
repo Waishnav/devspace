@@ -13,6 +13,7 @@ import {
 import { createDb, member, organization, user, verifyRun, workspace } from "@devspace/db";
 import fc from "fast-check";
 import { beforeAll, describe, expect, it } from "vitest";
+import { stubGitHubRepos } from "./github-stub.ts";
 import {
   getRepoSettings,
   listReposWithSettings,
@@ -377,8 +378,15 @@ describe("verify runs", () => {
 
     expect((await patch("not json")).status).toBe(400);
 
-    // The test worker has no GitHub token, so no repository is visible.
-    expect((await patch(JSON.stringify({ computeMode: "codespace" }))).status).toBe(404);
+    // The caller's installations list other repositories only.
+    const restore = stubGitHubRepos(["acme/other"]);
+
+    try {
+      expect((await patch(JSON.stringify({ computeMode: "codespace" }))).status).toBe(404);
+    } finally {
+      restore();
+    }
+
     expect(await getRepoSettings(db, "org_local_dev", "acme/app")).toEqual(DEFAULT_REPO_COMPUTE_CONFIG);
   });
 });

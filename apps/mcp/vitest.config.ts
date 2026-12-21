@@ -15,6 +15,8 @@ export default defineConfig({
           GITHUB_CLIENT_ID: "test-gh-client-id",
           GITHUB_CLIENT_SECRET: "test-gh-client-secret",
           DEVSPACE_DEV_TOKEN: "dev-test-token-123",
+          // The dev principal's GitHub token; tests that reach GitHub substitute it (test/github-stub.ts).
+          GITHUB_TOKEN: "ghu_test_token",
           AUTONOMOUS_JOBS_ENABLED: "false",
           DEVSPACE_KILL_SWITCH: "false",
           TEST_MIGRATIONS: migrations,

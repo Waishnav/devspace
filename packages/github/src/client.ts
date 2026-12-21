@@ -127,8 +127,18 @@ function sleepMs(ms: number): Promise<void> {
   });
 }
 
+/**
+ * An Octokit client that is safe inside a Workers request. The throttling plugin queues every
+ * request through module-level Bottleneck limiters shared across the isolate, so one request's
+ * GitHub call could settle in another request's context and workerd cancels it as hung. Retry
+ * also waits through Bottleneck. Both are off: a rate limit or 5xx surfaces at once as an error.
+ */
+export function createWorkerOctokit(token: string): Octokit {
+  return new Octokit({ auth: token, throttle: { enabled: false }, retry: { enabled: false } });
+}
+
 export function createGitHubGateway(token: string): GitHubGateway {
-  const octokit = new Octokit({ auth: token });
+  const octokit = createWorkerOctokit(token);
 
   const listRepos = (limit = 30): Effect.Effect<ReadonlyArray<RepoSummary>, GitHubApiError> =>
     Effect.tryPromise({
