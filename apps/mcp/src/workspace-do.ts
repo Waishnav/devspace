@@ -921,7 +921,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         return {
           stdout: "",
           stderr:
-            "Run `devspace verify [target]`, `devspace verify --cmd \"<command>\"` or `devspace verify --resume <run_id>` as a standalone bash command (not inside a shell pipeline) so CI polling runs outside the Durable Object.\n",
+            "Run `devspace verify [target]`, `devspace verify --cmd \"<command>\"` or `devspace verify --resume <run_id>` as a standalone bash command (not inside a shell pipeline).\n",
           exitCode: 1,
         };
       }
@@ -1910,12 +1910,12 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       const current = this.loadOwnership();
 
       if (current.version !== input.expectedVersion) {
-        return { ok: false, status: 409, error: "Workspace changed during the handoff; prepare it again." };
+        return { ok: false, status: 409, error: "The workspace changed while it was being moved to the Codespace; try again." };
       }
 
       if (input.mode === "fresh" && current.owner !== "edge") {
         // Handing edge files in over a worktree that owns newer changes would lose them.
-        return { ok: false, status: 409, error: `Workspace is owned by "${current.owner}"; resume on the Codespace worktree instead.` };
+        return { ok: false, status: 409, error: `This workspace's files are held by its Codespace (${current.owner}); continue there instead.` };
       }
 
       if (input.mode === "fresh") {

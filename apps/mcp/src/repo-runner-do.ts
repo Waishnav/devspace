@@ -871,7 +871,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
           }
         }
 
-        this.failPending("the runner reconnected");
+        this.failPending("the Codespace's connection to DevSpace restarted");
         const nowMs = Date.now();
         const wasStarting = state.lifecycle === "starting";
 
@@ -968,7 +968,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return;
     }
 
-    this.failPending("the runner disconnected");
+    this.failPending("the Codespace's connection to DevSpace dropped");
     const state = this.loadState();
 
     if (state) {
@@ -1002,13 +1002,13 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const socket = this.runnerSocket();
 
     if (!socket) {
-      return Promise.resolve({ ok: false, error: { code: "unreachable", message: "The runner is not connected." } });
+      return Promise.resolve({ ok: false, error: { code: "unreachable", message: "DevSpace is not connected to the Codespace." } });
     }
 
     return new Promise<RunnerReply>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(frame.id);
-        resolve({ ok: false, error: { code: "timeout", message: `The runner did not answer within ${timeoutMs} ms.` } });
+        resolve({ ok: false, error: { code: "timeout", message: `The Codespace did not answer within ${timeoutMs} ms.` } });
       }, timeoutMs);
 
       this.pending.set(frame.id, { resolve, timer });
@@ -1308,11 +1308,11 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     if (!this.isConnected(identity)) {
-      return fail(409, "The runner is not connected; start the Codespace and wait for it.");
+      return fail(409, "DevSpace is not connected to the Codespace; start the Codespace and wait for it.");
     }
 
     if (this.ctx.storage.sql.exec("SELECT 1 FROM runner_discards WHERE workspace_id = ? AND done = 0", input.workspaceId).toArray().length > 0) {
-      return fail(409, "This workspace's worktree is still being discarded; retry shortly.");
+      return fail(409, "This workspace's copy in the Codespace is still being discarded; retry shortly.");
     }
 
     const cached = this.ownedRow(input.workspaceId);
@@ -1372,7 +1372,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         // The edge owns it: always offer its files. The runner, which knows its disk, refuses
         // with unsynced_changes if the worktree holds work the edge never acknowledged.
         if (prepared.files.length > MAX_HANDOFF_FILES || prepared.totalBytes > MAX_HANDOFF_BYTES) {
-          return fail(413, `The workspace's changes exceed the handoff ceiling (${MAX_HANDOFF_FILES} files, ${MAX_HANDOFF_BYTES} bytes).`);
+          return fail(413, `The workspace's changes are too large to move to the Codespace (limit: ${MAX_HANDOFF_FILES} files, ${MAX_HANDOFF_BYTES} bytes).`);
         }
 
         const reply = await this.request(
@@ -1392,12 +1392,12 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
           if (reply.error.code === "unsynced_changes") {
             // The worktree holds work the edge never received. Never force over it.
             if (prepared.edgeChangedSinceSync || prepared.ownership.syncedVersion === null) {
-              return fail(409, "Both the edge and the Codespace worktree changed this workspace since the last sync-back; resolve it before handing in.");
+              return fail(409, "Both the copy outside the Codespace and the copy inside it changed since they were last synced; resolve it before continuing in the Codespace.");
             }
 
             mode = "resume";
           } else {
-            return fail(runnerErrorStatus(reply.error.code), `handoff_in failed: ${reply.error.message}`);
+            return fail(runnerErrorStatus(reply.error.code), `Moving the workspace to the Codespace failed: ${reply.error.message}`);
           }
         } else {
           mode = "fresh";
@@ -1434,12 +1434,12 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       }
 
       // Only an edge edit racing the handoff is worth another attempt.
-      if (claimed.status !== 409 || !claimed.error.startsWith("Workspace changed during the handoff")) {
+      if (claimed.status !== 409 || !claimed.error.startsWith("The workspace changed while it was being moved")) {
         return claimed;
       }
     }
 
-    return fail(409, "The workspace kept changing on the edge during the handoff; retry.");
+    return fail(409, "The workspace kept changing while it was being moved to the Codespace; retry.");
   }
 
   /** Keeps the hello's worktree list current after this connection creates one. */
@@ -1556,7 +1556,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const state = this.loadState();
 
     if (!state || !this.isConnected(state)) {
-      return fail(409, "The runner is not connected.");
+      return fail(409, "DevSpace is not connected to the Codespace.");
     }
 
     if (this.hasRunningExec(ref.workspaceId)) {
@@ -1893,7 +1893,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const state = this.loadState();
 
     if (!state || !this.isConnected(state)) {
-      return fail(409, "The runner is not connected.");
+      return fail(409, "DevSpace is not connected to the Codespace.");
     }
 
     // Abuse backstop, not the spend guard (that is the daily hours cap).
