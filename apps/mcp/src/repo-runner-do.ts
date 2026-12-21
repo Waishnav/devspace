@@ -1747,7 +1747,11 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     if (stranded.length > 0 && !input.force) {
       const ids = stranded.map((ref) => ref.workspaceId).join(", ");
 
-      return fail(409, `Workspaces ${ids} hold changes that exist only in the Codespace; destroying it needs force.`);
+      return {
+        ...fail(409, `Workspaces ${ids} hold changes that exist only in the Codespace; destroying it needs force.`),
+        status: 409,
+        codespaceOnlyChanges: stranded.map((ref) => ref.workspaceId),
+      };
     }
 
     let deleted = false;

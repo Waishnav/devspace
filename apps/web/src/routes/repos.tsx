@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { useRef } from "react";
 import { Cloud, ExternalLink, FolderGit2, Lock, RefreshCw, ShieldCheck, Workflow } from "lucide-react";
+import { CodespaceCard } from "@/components/CodespaceCard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -94,82 +95,81 @@ function RepoRow({ repo, canEditSettings }: { readonly repo: RepoWithSettings; r
   const mode = modeMutation.isPending && modeMutation.variables ? modeMutation.variables : repo.settings.computeMode;
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-      <div className="min-w-0 space-y-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-xs font-medium text-foreground">{repo.fullName}</span>
-          {repo.private && (
-            <Badge variant="outline" className="gap-1">
-              <Lock className="size-2.5" />
-              Private
+    <div className="space-y-3 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-xs font-medium text-foreground">{repo.fullName}</span>
+            {repo.private && (
+              <Badge variant="outline" className="gap-1">
+                <Lock className="size-2.5" />
+                Private
+              </Badge>
+            )}
+            <Badge
+              variant={repo.hasDevspaceWorkflow ? "success" : "secondary"}
+              title={
+                repo.hasDevspaceWorkflow
+                  ? "devspace-verify.yml was found when a workspace was last opened on this repository."
+                  : "No devspace-verify.yml was found, or no workspace has been opened on this repository yet."
+              }
+            >
+              <ShieldCheck className="size-3" />
+              {repo.hasDevspaceWorkflow ? "CI Verify Ready" : "Needs devspace-verify.yml"}
+            </Badge>
+          </div>
+          <div className="text-[11px] text-muted-foreground">
+            Default branch: <span className="font-mono">{repo.defaultBranch}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-col items-end gap-1">
+          {canEditSettings ? (
+            <div
+              role="radiogroup"
+              aria-label={`Compute mode for ${repo.fullName}`}
+              className="inline-flex rounded-md border border-border bg-background p-0.5"
+            >
+              {(["ci", "codespace"] as const).map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === option}
+                  disabled={modeMutation.isPending}
+                  onClick={() => {
+                    if (inFlight.current || option === repo.settings.computeMode) {
+                      return;
+                    }
+
+                    inFlight.current = true;
+                    modeMutation.mutate(option);
+                  }}
+                  className={cn(
+                    "inline-flex cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-default",
+                    mode === option
+                      ? "bg-secondary text-secondary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {option === "ci" ? <Workflow className="size-3" /> : <Cloud className="size-3" />}
+                  {COMPUTE_MODE_LABELS[option]}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <Badge variant="outline" title="Only organization owners or admins can change compute mode.">
+              {repo.settings.computeMode === "ci" ? <Workflow className="size-3" /> : <Cloud className="size-3" />}
+              {COMPUTE_MODE_LABELS[repo.settings.computeMode]}
             </Badge>
           )}
-          <Badge
-            variant={repo.hasDevspaceWorkflow ? "success" : "secondary"}
-            title={
-              repo.hasDevspaceWorkflow
-                ? "devspace-verify.yml was found when a workspace was last opened on this repository."
-                : "No devspace-verify.yml was found, or no workspace has been opened on this repository yet."
-            }
-          >
-            <ShieldCheck className="size-3" />
-            {repo.hasDevspaceWorkflow ? "CI Verify Ready" : "Needs devspace-verify.yml"}
-          </Badge>
-        </div>
-        <div className="text-[11px] text-muted-foreground">
-          Default branch: <span className="font-mono">{repo.defaultBranch}</span>
+          {modeMutation.error && (
+            <span className="text-[11px] text-destructive">Not saved: {modeMutation.error.message}</span>
+          )}
         </div>
       </div>
-
-      <div className="flex flex-col items-end gap-1">
-        {canEditSettings ? (
-          <div
-            role="radiogroup"
-            aria-label={`Compute mode for ${repo.fullName}`}
-            className="inline-flex rounded-md border border-border bg-background p-0.5"
-          >
-            {(["ci", "codespace"] as const).map((option) => (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                aria-checked={mode === option}
-                disabled={modeMutation.isPending}
-                onClick={() => {
-                  if (inFlight.current || option === repo.settings.computeMode) {
-                    return;
-                  }
-
-                  inFlight.current = true;
-                  modeMutation.mutate(option);
-                }}
-                className={cn(
-                  "inline-flex cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-default",
-                  mode === option
-                    ? "bg-secondary text-secondary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {option === "ci" ? <Workflow className="size-3" /> : <Cloud className="size-3" />}
-                {COMPUTE_MODE_LABELS[option]}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <Badge variant="outline" title="Only organization owners or admins can change compute mode.">
-            {repo.settings.computeMode === "ci" ? <Workflow className="size-3" /> : <Cloud className="size-3" />}
-            {COMPUTE_MODE_LABELS[repo.settings.computeMode]}
-          </Badge>
-        )}
-        {mode === "codespace" && (
-          <span className="text-[11px] text-muted-foreground">
-            Not active yet: commands still run through CI until Codespace support ships.
-          </span>
-        )}
-        {modeMutation.error && (
-          <span className="text-[11px] text-destructive">Not saved: {modeMutation.error.message}</span>
-        )}
-      </div>
+      {/* Follows the saved mode, not the optimistic toggle: Start and Rebuild refuse until the mode is saved. */}
+      {repo.settings.computeMode === "codespace" && <CodespaceCard repo={repo} canEditSettings={canEditSettings} />}
     </div>
   );
 }

@@ -6,6 +6,7 @@ import type {
   WorkspaceDiffSummary,
   WorkspaceMetadata,
 } from "@devspace/core";
+import type { CodespaceStatus } from "@/lib/codespace";
 
 export const MCP_BASE_URL =
   import.meta.env.VITE_MCP_URL ?? "http://localhost:7677";
@@ -26,9 +27,29 @@ export interface WorkspaceRecord {
   readonly updatedAt: string;
 }
 
-export interface WorkspaceStatusResponse {
+/**
+ * While a Codespace holds a workspace's files, the edge diff is the last state synced back from it:
+ * `codespaceHasNewerChanges` says so and `syncedAt` dates that sync.
+ */
+export interface CodespaceSyncFields {
+  readonly codespaceHasNewerChanges?: boolean;
+  readonly syncedAt?: string | null;
+}
+
+export type WorkspaceDiff = WorkspaceDiffSummary & CodespaceSyncFields;
+
+/** Who holds a workspace's files and, when something went wrong, the plain reason why. */
+export interface WorkspaceOwnershipView {
+  readonly owner: "edge" | "codespace" | "needs_wake";
+  /** Why the files are not on the edge, or what was lost; null when nothing needs explaining. */
+  readonly reason: string | null;
+  readonly syncedAt: string | null;
+}
+
+export interface WorkspaceStatusResponse extends CodespaceSyncFields {
   readonly metadata: WorkspaceMetadata;
   readonly diff: WorkspaceDiffSummary;
+  readonly ownership?: WorkspaceOwnershipView | null;
 }
 
 export interface GitHubInstallationRecord {
@@ -149,6 +170,73 @@ export async function updateRepoSettings(
   return data.settings;
 }
 
+export interface CodespaceResponse {
+  readonly repo: string;
+  readonly settings: RepoComputeConfig;
+  readonly codespace: CodespaceStatus;
+}
+
+/**
+ * A refused request. `codespaceOnlyChanges` lists workspaces whose changes exist only in the
+ * Codespace; `stillStopping` marks a start that must wait for GitHub to finish a stop.
+ */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly codespaceOnlyChanges: ReadonlyArray<string> = [],
+    readonly stillStopping = false,
+  ) {
+    super(message);
+  }
+}
+
+function codespaceUrl(repo: Pick<RepoSummary, "owner" | "name">, suffix = ""): string {
+  return `${MCP_BASE_URL}/api/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/codespace${suffix}`;
+}
+
+/** Status from D1 (and at most one read-only GitHub call); never starts a Codespace. */
+export async function fetchCodespace(repo: Pick<RepoSummary, "owner" | "name">, devToken: string): Promise<CodespaceResponse> {
+  const response = await fetch(codespaceUrl(repo), { credentials: "include", headers: buildHeaders(devToken) });
+
+  if (!response.ok) {
+    throw new ApiError(await readErrorMessage(response), response.status);
+  }
+
+  // SAFETY: GET /api/repos/:owner/:name/codespace returns { repo, settings, codespace }.
+  return (await response.json()) as CodespaceResponse;
+}
+
+export type CodespaceActionRequest =
+  | { readonly action: "start" | "stop" }
+  | { readonly action: "rebuild" | "delete"; readonly discardCodespaceChanges: boolean };
+
+export async function runCodespaceAction(
+  repo: Pick<RepoSummary, "owner" | "name">,
+  request: CodespaceActionRequest,
+  devToken: string,
+): Promise<void> {
+  const discard = "discardCodespaceChanges" in request && request.discardCodespaceChanges;
+
+  const response = await fetch(request.action === "delete" ? codespaceUrl(repo) : codespaceUrl(repo, `/${request.action}`), {
+    method: request.action === "delete" ? "DELETE" : "POST",
+    credentials: "include",
+    headers: { ...buildHeaders(devToken), "Content-Type": "application/json" },
+    body: discard ? JSON.stringify({ discardCodespaceChanges: true }) : undefined,
+  });
+
+  if (!response.ok) {
+    // SAFETY: the Codespace routes refuse with { error, codespaceOnlyChanges?, stillStopping? }.
+    const data = (await response.json().catch(() => ({}))) as {
+      readonly error?: string;
+      readonly codespaceOnlyChanges?: ReadonlyArray<string>;
+      readonly stillStopping?: boolean;
+    };
+
+    throw new ApiError(data.error ?? `Request failed (${response.status})`, response.status, data.codespaceOnlyChanges ?? [], data.stillStopping === true);
+  }
+}
+
 export async function deleteWorkspace(workspaceId: string, devToken: string): Promise<void> {
   const response = await fetch(`${MCP_BASE_URL}/api/workspaces/${encodeURIComponent(workspaceId)}`, {
     method: "DELETE",
@@ -193,7 +281,7 @@ export async function fetchWorkspaces(devToken: string): Promise<ReadonlyArray<W
   return data.workspaces ?? [];
 }
 
-export async function fetchWorkspaceDiff(workspaceId: string, devToken: string): Promise<WorkspaceDiffSummary | null> {
+export async function fetchWorkspaceDiff(workspaceId: string, devToken: string): Promise<WorkspaceDiff | null> {
   const response = await fetch(`${MCP_BASE_URL}/api/workspaces/${encodeURIComponent(workspaceId)}/diff`, {
     credentials: "include",
     headers: buildHeaders(devToken),
@@ -203,8 +291,8 @@ export async function fetchWorkspaceDiff(workspaceId: string, devToken: string):
     return null;
   }
 
-  // SAFETY: /api/workspaces/:id/diff returns WorkspaceDiffSummary JSON.
-  return (await response.json()) as WorkspaceDiffSummary;
+  // SAFETY: /api/workspaces/:id/diff returns WorkspaceDiffSummary JSON plus the ownership fields.
+  return (await response.json()) as WorkspaceDiff;
 }
 
 export async function fetchWorkspaceStatus(

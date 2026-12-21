@@ -7,19 +7,9 @@ export type ComputeMode = "ci" | "codespace";
 
 export const COMPUTE_MODES = ["ci", "codespace"] as const satisfies ReadonlyArray<ComputeMode>;
 
-/** GitHub Codespaces machine types DevSpace offers: 2-core, 4-core and 8-core. */
-export const CODESPACE_MACHINES = ["basicLinux32gb", "standardLinux32gb", "premiumLinux"] as const;
+import { CODESPACE_MACHINES, type CodespaceMachine, REPO_COMPUTE_BOUNDS } from "./compute-policy.ts";
 
-export type CodespaceMachine = (typeof CODESPACE_MACHINES)[number];
-
-/** Inclusive bounds for the numeric Codespace policy settings. */
-export const REPO_COMPUTE_BOUNDS = {
-  // DevSpace stops the box itself; GitHub's own 15-minute idle timer is only the backstop.
-  codespaceIdleMinutes: { min: 1, max: 60 },
-  // GitHub's retention_period_minutes allows at most 14 days.
-  codespaceRetentionDays: { min: 1, max: 14 },
-  codespaceDailyHoursCap: { min: 1, max: 24 },
-} as const;
+export { CODESPACE_MACHINES, type CodespaceMachine, REPO_COMPUTE_BOUNDS };
 
 /** Per-repository compute policy the user sets in the dashboard. */
 export interface RepoComputeConfig {

@@ -49,6 +49,7 @@ export type EnsureStartedRpcResult =
       readonly codespaceName: string;
       readonly created: boolean;
     }
+  | CodespaceOnlyChangesError
   | RpcErrorResult;
 
 /**
@@ -57,6 +58,15 @@ export type EnsureStartedRpcResult =
  * (runner-bootstrap.ts) and ask again.
  */
 export const BOOTSTRAP_REQUIRED_STATUS = 428;
+
+/**
+ * A destroy or rebuild refused without `force`: these workspaces hold changes that exist only in
+ * the Codespace, so the caller can name what would be lost before asking again with `force`.
+ */
+export interface CodespaceOnlyChangesError extends RpcErrorResult {
+  readonly status: 409;
+  readonly codespaceOnlyChanges: ReadonlyArray<string>;
+}
 
 export type CodespaceLifecycle = "none" | "starting" | "running" | "stopped";
 
@@ -215,6 +225,7 @@ export type DestroyCodespaceRpcResult =
       /** Workspaces whose Codespace-only changes were discarded because `force` was set. */
       readonly discarded: ReadonlyArray<string>;
     }
+  | CodespaceOnlyChangesError
   | RpcErrorResult;
 
 export interface RebuildRpcInput extends DestroyCodespaceRpcInput, Omit<EnsureStartedRpcInput, "githubToken"> {}
