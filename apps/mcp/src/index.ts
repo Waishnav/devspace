@@ -309,6 +309,13 @@ app.all("/api/auth/*", async (c) => {
 });
 
 app.all("/mcp", async (c) => {
+  // Stateless server: there is no server-to-client stream to open (GET) and no session to end
+  // (DELETE). Streamable HTTP says to answer both with 405; the SDK's own GET handler would open
+  // an SSE stream nothing ever writes to, which workerd cancels as a hung request.
+  if (c.req.method === "GET" || c.req.method === "DELETE") {
+    return c.body(null, 405, { Allow: "POST" });
+  }
+
   const principal = await resolvePrincipal(c.req.raw, c.env);
 
   if (!principal) {
