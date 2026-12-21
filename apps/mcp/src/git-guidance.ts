@@ -47,7 +47,13 @@ function stripGlobalOptions(args: ReadonlyArray<string>): ReadonlyArray<string> 
  * Real `git log` flags the workspace git does not implement. Telemetry names a
  * refused flag only when it is one of these; any other text is `git log <unknown flag>`.
  */
-const KNOWN_LOG_FLAGS = new Set(['-p', '-u', '-S', '-G', '-L', '-g', '-i', '-E', '-F', '-z', '--patch', '--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--follow', '--graph', '--all', '--since', '--until', '--after', '--before', '--author', '--committer', '--grep', '--reverse', '--merges', '--no-merges', '--first-parent', '--decorate', '--abbrev-commit', '--date', '--max-count', '--skip', '--branches', '--remotes', '--tags', '--cherry-pick', '--left-right', '--full-history', '--diff-filter', '--relative-date', '--no-patch']);
+const KNOWN_LOG_FLAGS = new Set([
+  ...["-p", "-u", "-S", "-G", "-L", "-g", "-i", "-E", "-F", "-z"],
+  ...["--patch", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--follow", "--graph", "--all"],
+  ...["--since", "--until", "--after", "--before", "--author", "--committer", "--grep", "--reverse", "--merges"],
+  ...["--no-merges", "--first-parent", "--decorate", "--abbrev-commit", "--date", "--max-count", "--skip", "--branches"],
+  ...["--remotes", "--tags", "--cherry-pick", "--left-right", "--full-history", "--diff-filter", "--relative-date", "--no-patch"],
+]);
 
 /** A flag without any glued value: `--grep=x` -> `--grep`, `-Sfoo` -> `-S`. */
 function flagName(arg: string): string {
