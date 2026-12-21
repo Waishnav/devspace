@@ -10,6 +10,12 @@
   "bin": {
     "devspace-runner": "./dist/devspace-runner.mjs"
   },
+  "exports": {
+    "./bundle": {
+      "types": "./bundle.d.ts",
+      "default": "./dist/devspace-runner.mjs"
+    }
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

@@ -64,6 +64,10 @@ export type RoutingEvent =
       readonly form?: string;
       readonly isError: boolean;
       readonly elapsedMs: number;
+      /** Who served it: the Edge VFS (Worker or WorkspaceDO) or the Codespace. */
+      readonly servedBy?: "edge" | "codespace";
+      /** The (user, repository) runner's id when the workspace is in Codespace mode (see MachineEvent). */
+      readonly runner?: string;
     }
   | {
       readonly event: "verify.started";

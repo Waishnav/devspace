@@ -56,6 +56,7 @@ import type {
   OwnershipChangeRpcInput,
   OwnershipRpcResult,
   PrepareHandoffInRpcResult,
+  RoutingRpcResult,
   WorkspaceOwnership,
   DiffRpcResult,
   EditFileRpcInput,
@@ -1780,6 +1781,17 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     const stat = await this.fsStatOrNull(fullPath);
 
     return stat && stat.isFile ? this.getComputer().fs.readFile(fullPath, "utf8") : null;
+  }
+
+  /** One read-only call for the Worker's routing: who holds the files, and the workspace's identity. */
+  public async getRouting(organizationId: string): Promise<RoutingRpcResult> {
+    const auth = this.requireAuthorizedMetadata(organizationId);
+
+    if ("ok" in auth) {
+      return auth;
+    }
+
+    return { ok: true, metadata: auth, ownership: this.loadOwnership() };
   }
 
   public async getOwnership(organizationId: string): Promise<OwnershipRpcResult> {

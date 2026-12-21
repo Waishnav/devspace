@@ -269,3 +269,11 @@ export type OwnershipRpcResult =
       readonly ownership: WorkspaceOwnership;
     }
   | RpcErrorResult;
+
+export type RoutingRpcResult =
+  | {
+      readonly ok: true;
+      readonly metadata: WorkspaceMetadata;
+      readonly ownership: WorkspaceOwnership;
+    }
+  | RpcErrorResult;

@@ -28,6 +28,8 @@ import {
   patchRepoSettings,
   repoKey,
 } from "./repo-settings.ts";
+import { destroyWorkspaceEverywhere, registerCodespaceRoutes } from "./codespace-api.ts";
+import { RUNNER_BUNDLE_PATH, RUNNER_START_SCRIPT_PATH, runnerBundleResponse, runnerStartScript } from "./runner-bootstrap.ts";
 import { connectRunner } from "./runner-auth.ts";
 import { constantTimeSecretEquals } from "./secrets.ts";
 import { cleanupShadowBranch } from "./shadow-branch.ts";
@@ -308,6 +310,11 @@ app.get("/.well-known/oauth-authorization-server", (c) => {
 // devspace-runner dials in from a Codespace; authentication happens on the upgrade.
 app.get("/api/runner/ws", (c) => connectRunner(c.env, c.req.raw));
 
+// What a Codespace's devcontainer fetches to start the runner (runner-bootstrap.ts). Public: the
+// bundle and script carry no secret; the runner authenticates with its Codespace's own token.
+app.get(RUNNER_START_SCRIPT_PATH, (c) => c.body(runnerStartScript(c.env), 200, { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-store" }));
+app.get(RUNNER_BUNDLE_PATH, () => runnerBundleResponse());
+
 app.all("/api/auth/*", async (c) => {
   const auth = buildAuth(c.env);
 
@@ -435,6 +442,8 @@ app.patch("/api/repos/:owner/:name/settings", async (c) => {
 
   return c.json(result.repo);
 });
+
+registerCodespaceRoutes(app, resolvePrincipal);
 
 app.get("/api/workspaces/:id/verify-runs", async (c) => {
   const principal = await resolvePrincipal(c.req.raw, c.env);
@@ -584,13 +593,16 @@ app.get("/api/workspaces/:id/diff", async (c) => {
     locationHint: "enam",
   });
 
-  const result = await stub.getDiff(principal.organizationId);
+  // Never wakes a Codespace: while one holds the files this is the last state synced back.
+  const [result, ownership] = await Promise.all([stub.getDiff(principal.organizationId), stub.getOwnership(principal.organizationId)]);
 
   if (!result.ok) {
     return c.json({ error: result.error }, result.status);
   }
 
-  return c.json(result.diff);
+  const filesHeldBy = ownership.ok ? ownership.ownership.owner : "edge";
+
+  return c.json({ ...result.diff, filesHeldBy, codespaceHasNewerChanges: filesHeldBy !== "edge" });
 });
 
 app.get("/api/workspaces/:id/status", async (c) => {
@@ -611,13 +623,22 @@ app.get("/api/workspaces/:id/status", async (c) => {
     locationHint: "enam",
   });
 
-  const result = await stub.getStatus(principal.organizationId);
+  const [result, ownership] = await Promise.all([stub.getStatus(principal.organizationId), stub.getOwnership(principal.organizationId)]);
 
   if (!result.ok) {
     return c.json({ error: result.error }, result.status);
   }
 
-  return c.json({ metadata: result.metadata, diff: result.diff });
+  const filesHeldBy = ownership.ok ? ownership.ownership.owner : "edge";
+
+  return c.json({
+    metadata: result.metadata,
+    diff: result.diff,
+    filesHeldBy,
+    // The edge's diff is the last state synced back; the Codespace may have changed files since.
+    codespaceHasNewerChanges: filesHeldBy !== "edge",
+    syncedAt: ownership.ok ? ownership.ownership.syncedAt : null,
+  });
 });
 
 app.delete("/api/workspaces/:id", async (c) => {
@@ -638,7 +659,7 @@ app.delete("/api/workspaces/:id", async (c) => {
     locationHint: "enam",
   });
 
-  const result = await stub.destroy(principal.organizationId);
+  const result = await destroyWorkspaceEverywhere(c.env, stub, principal.organizationId, workspaceId);
 
   if (!result.ok) {
     return c.json({ error: result.error }, result.status);

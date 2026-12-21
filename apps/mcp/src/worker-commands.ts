@@ -9,6 +9,7 @@ import { createDb, verifyRun } from "@devspace/db";
 import { createGitHubGateway, isPullRequestCreate, unsupportedGhForm } from "@devspace/github";
 import { and, count, eq, gte } from "drizzle-orm";
 import { Effect } from "effect";
+import { CALL_WAIT_MS, resumeExec, syncBackToEdge } from "./codespace-routing.ts";
 import type { WorkerEnv } from "./env.ts";
 import { getRepoSettings } from "./repo-settings.ts";
 import { VERIFY_USAGE, parseVerifyArgs, verifyCommandRefusal } from "./verify-args.ts";
@@ -231,6 +232,25 @@ async function executeWorkerCommand(
 
   const subcommand = args[0] ?? "status";
 
+  if (subcommand === "exec") {
+    const execId = args[1] === "--resume" ? args[2] : undefined;
+
+    if (execId === undefined || args.length !== 3 || !/^ex_[0-9a-f]{32}$/.test(execId)) {
+      return { stdout: "", stderr: `Usage: devspace exec --resume <exec_id>\n`, exitCode: 1 };
+    }
+
+    const metaRes = await params.stub.getMetadata(params.principal.organizationId);
+
+    if (!metaRes.ok) {
+      return { stdout: "", stderr: `${metaRes.error}\n`, exitCode: 1 };
+    }
+
+    const resumed = await resumeExec(params.env, params.principal, metaRes.metadata, execId);
+    const output = resumed.content.map((part) => part.text).join("\n");
+
+    return resumed.isError ? { stdout: "", stderr: `${output}\n`, exitCode: 1 } : { stdout: `${output}\n`, stderr: "", exitCode: 0 };
+  }
+
   if (subcommand === "status") {
     const statusRes = await params.stub.getStatus(params.principal.organizationId);
 
@@ -239,13 +259,16 @@ async function executeWorkerCommand(
     }
 
     const { metadata, diff } = statusRes;
+    const routing = await params.stub.getRouting(params.principal.organizationId);
+    const owner = routing.ok ? routing.ownership.owner : "edge";
 
     const lines = [
       `workspace: ${metadata.workspaceId}`,
       `repo: ${metadata.repo}`,
       `base: ${metadata.baseRef} (${metadata.baseSha.slice(0, 8)})`,
       `branch: ${metadata.branchName}`,
-      `dirty_files: ${diff.files.length} (+${diff.totalAdditions} -${diff.totalDeletions})`,
+      `dirty_files: ${diff.files.length} (+${diff.totalAdditions} -${diff.totalDeletions})${owner === "edge" ? "" : " as of the last sync from the Codespace"}`,
+      `files_held_by: ${owner === "edge" ? "edge" : owner === "codespace" ? "codespace (running)" : "codespace (stopped before syncing back; the next command wakes it)"}`,
       `ci_workflow: ${metadata.setupState.hasDevspaceWorkflow ? ".github/workflows/devspace-verify.yml (configured)" : "not configured (use devspace-setup skill)"}`,
     ];
 
@@ -435,6 +458,25 @@ async function runVerify(
 
   if (quotaError) {
     return refuse("quota_exceeded", quotaError);
+  }
+
+  // CI verifies the edge copy: while a Codespace holds newer files, bring them back first.
+  const routing = await params.stub.getRouting(params.principal.organizationId);
+
+  if (routing.ok && routing.ownership.owner !== "edge") {
+    const notSynced = await syncBackToEdge({
+      env: params.env,
+      principal: params.principal,
+      organizationId: params.principal.organizationId,
+      workspaceId: params.workspaceId,
+      metadata: routing.metadata,
+      ownership: routing.ownership,
+      deadline: Date.now() + CALL_WAIT_MS,
+    });
+
+    if (notSynced !== null) {
+      return refuse("sync_back_failed", `devspace verify did not run: ${notSynced}`);
+    }
   }
 
   const payloadRes = await params.stub.getVerifyPayload(params.principal.organizationId);

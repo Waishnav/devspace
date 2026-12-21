@@ -16,6 +16,7 @@
     "@devspace/core": "workspace:*",
     "@devspace/db": "workspace:*",
     "@devspace/github": "workspace:*",
+    "@devspace/runner": "workspace:*",
     "@modelcontextprotocol/sdk": "catalog:",
     "@platformatic/vfs": "^0.5.0",
     "drizzle-orm": "catalog:",

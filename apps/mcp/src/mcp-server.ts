@@ -13,9 +13,20 @@ import { and, count, eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { WorkerEnv } from "./env.ts";
+import {
+  codespacesEnabled,
+  decideRoute,
+  loadComputeSettings,
+  runnerTelemetryId,
+  serveInCodespace,
+  virtualRead,
+  type CodespaceCall,
+  type ToolText,
+} from "./codespace-routing.ts";
+import { machineNeed } from "./machine-commands.ts";
 import { recordRepoSetupState } from "./repo-settings.ts";
 import { classifyCall, logCostEvent, logRoutingEvent, type CallSignal } from "./telemetry.ts";
-import { tryExecuteWorkerCommand } from "./worker-commands.ts";
+import { parseStandaloneCommand, tryExecuteWorkerCommand } from "./worker-commands.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 import {
   buildWorkspaceDoName,
@@ -112,6 +123,8 @@ async function checkAppInstalled(
 interface ToolCallRecord {
   workspaceId: string | undefined;
   signals: ReadonlyArray<CallSignal>;
+  servedBy?: "edge" | "codespace";
+  runner?: string;
 }
 
 export type WaitUntilFn = (task: Promise<void>) => void;
@@ -163,6 +176,8 @@ export function createDevSpaceMcpServer(
         ...classifyCall(call.signals),
         isError,
         elapsedMs: Date.now() - startedAt,
+        ...(call.servedBy === undefined ? {} : { servedBy: call.servedBy }),
+        ...(call.runner === undefined ? {} : { runner: call.runner }),
       });
 
       if (call.workspaceId && call.signals.some((signal) => signal.kind === "pull_request")) {
@@ -173,6 +188,62 @@ export function createDevSpaceMcpServer(
         });
       }
     }
+  };
+
+  /**
+   * Routes one workspace call (docs/v2-plan.md section 5): returns the Codespace's answer when
+   * the Codespace holds the files or this call wakes it, or null to serve it on the edge.
+   */
+  const routeToCodespace = async (
+    call: ToolCallRecord,
+    stub: DurableObjectStub<WorkspaceDO>,
+    workspaceId: string,
+    request: CodespaceCall,
+  ): Promise<ToolText | null> => {
+    const routing = await stub.getRouting(principal.organizationId);
+
+    // Missing or foreign workspaces: the edge gives its usual answer.
+    if (!routing.ok) {
+      return null;
+    }
+
+    const { metadata, ownership } = routing;
+    let needsMachine = false;
+    let computeMode: "ci" | "codespace" = "ci";
+
+    if (request.kind === "bash") {
+      needsMachine = machineNeed(request.command).needed;
+
+      // Settings are read only when they could matter: an edge-held workspace and a machine command.
+      if (ownership.owner === "edge" && needsMachine && codespacesEnabled(env)) {
+        computeMode = (await loadComputeSettings(env, principal.organizationId, metadata.repo)).computeMode;
+      }
+    }
+
+    const shape = request.kind === "bash" ? { kind: "bash" as const, needsMachine } : request.kind === "show_changes" ? { kind: "show_changes" as const } : { kind: "file" as const };
+    const route = decideRoute({ owner: ownership.owner, computeMode, codespacesEnabled: codespacesEnabled(env), call: shape });
+
+    if (ownership.owner !== "edge" || computeMode === "codespace") {
+      call.runner = runnerTelemetryId(env, metadata.userId, metadata.repo);
+    }
+
+    if (route === "edge") {
+      call.servedBy = "edge";
+
+      return null;
+    }
+
+    call.servedBy = "codespace";
+    const signals: CallSignal[] = [];
+
+    const result = await serveInCodespace(
+      { env, principal, workspaceId, stub, metadata, ownership, onSignal: (signal) => signals.push(signal) },
+      request,
+    );
+
+    call.signals = signals;
+
+    return result;
   };
 
   server.registerTool(
@@ -429,6 +500,17 @@ export function createDevSpaceMcpServer(
     async ({ workspace_id, path, offset, limit }) =>
       trackToolCall("read", workspace_id, async (call) => {
         const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+        const virtual = virtualRead(path, offset, limit);
+
+        if (virtual) {
+          return virtual;
+        }
+
+        const routed = await routeToCodespace(call, stub, workspace_id, { kind: "read", path, offset, limit });
+
+        if (routed) {
+          return routed;
+        }
 
         const data = await stub.readFile({
           organizationId: principal.organizationId,
@@ -462,6 +544,11 @@ export function createDevSpaceMcpServer(
     async ({ workspace_id, path, content }) =>
       trackToolCall("write", workspace_id, async (call) => {
         const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+        const routed = await routeToCodespace(call, stub, workspace_id, { kind: "write", path, content });
+
+        if (routed) {
+          return routed;
+        }
 
         const data = await stub.writeFile({
           organizationId: principal.organizationId,
@@ -508,6 +595,11 @@ export function createDevSpaceMcpServer(
         }));
 
         const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+        const routed = await routeToCodespace(call, stub, workspace_id, { kind: "edit", path, edits: normalizedEdits });
+
+        if (routed) {
+          return routed;
+        }
 
         const data = await stub.editFile({
           organizationId: principal.organizationId,
@@ -543,6 +635,16 @@ export function createDevSpaceMcpServer(
       trackToolCall("bash", workspace_id, async (call) => {
         const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
         const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+
+        // `devspace ...` is DevSpace's own command wherever the files are; everything else,
+        // `gh` and `git push` included, runs in the Codespace while it holds the files.
+        if (parseStandaloneCommand(command)?.[0] !== "devspace") {
+          const routed = await routeToCodespace(call, stub, workspace_id, { kind: "bash", command });
+
+          if (routed) {
+            return routed;
+          }
+        }
 
         const workerOutput = await tryExecuteWorkerCommand({
           env,
@@ -623,6 +725,11 @@ export function createDevSpaceMcpServer(
     async ({ workspace_id }) =>
       trackToolCall("show_changes", workspace_id, async (call) => {
         const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+        const routed = await routeToCodespace(call, stub, workspace_id, { kind: "show_changes" });
+
+        if (routed) {
+          return routed;
+        }
         const data = await stub.getDiff(principal.organizationId);
 
         if (!data.ok) {

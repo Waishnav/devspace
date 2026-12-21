@@ -6,7 +6,7 @@ import {
 } from "@devspace/core";
 
 export const VERIFY_USAGE =
-  'Usage: devspace status | devspace verify [target] [--cmd "<command>"] [--wait <seconds>] | devspace verify --resume <run_id>';
+  'Usage: devspace status | devspace verify [target] [--cmd "<command>"] [--wait <seconds>] | devspace verify --resume <run_id> | devspace exec --resume <exec_id>';
 
 // The whole bound by default: a runner often takes more than 20 seconds just to pick up the job.
 const DEFAULT_WAIT_SECONDS = MAX_VERIFY_WAIT_SECONDS;
