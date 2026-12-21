@@ -436,3 +436,30 @@ describe("a hello is the runner's statement of what is running", () => {
     expect(await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => state.storage.getAlarm())).not.toBeNull();
   });
 });
+
+describe("idle alarm while booting", () => {
+  it("never stops a Codespace whose runner has not connected yet inside the boot window, and stops it after", async () => {
+    const user = await seedUser(github, "user_boot", 131);
+    const stub = runnerStub(user.userId, REPO);
+    // A 1-minute idle setting: shorter than a Codespace takes to boot.
+    const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", idleMinutes: 1 });
+    expect(started.ok && started.status).toBe("starting");
+
+    // The idle deadline passes while it is still booting: it keeps booting.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const name = started.ok ? started.codespaceName : "";
+    expect(github.live(REPO).find((codespace) => codespace.name === name)?.state).toBe("Starting");
+    const rearmed = (await stub.getRunnerStatus()).idleStopAt;
+    expect(rearmed).not.toBeNull();
+
+    // The boot window ends with no runner: then it is stopped, and nothing is re-armed.
+    await runInDurableObject(stub, async (_instance: RepoRunnerDO, state) => {
+      const row = state.storage.sql.exec<{ value: string }>("SELECT value FROM runner_meta WHERE key = 'state'").one();
+      const record = { ...JSON.parse(row.value), startRequestedAt: Date.now() - 11 * 60 * 1000 };
+      state.storage.sql.exec("UPDATE runner_meta SET value = ? WHERE key = 'state'", JSON.stringify(record));
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(github.live(REPO).find((codespace) => codespace.name === name)?.state).toBe("Shutdown");
+    expect((await stub.getRunnerStatus()).idleStopAt).toBeNull();
+  });
+});

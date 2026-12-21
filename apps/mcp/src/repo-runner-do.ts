@@ -63,6 +63,9 @@ const DEFAULT_MACHINE = "basicLinux32gb";
 const GITHUB_BACKSTOP_IDLE_MINUTES = 15;
 const DEFAULT_RETENTION_DAYS = 7;
 const ACK_TIMEOUT_MS = 15_000;
+
+/** How long a starting Codespace may take for its runner to connect before the alarm stops it. */
+const BOOT_GRACE_MS = 10 * 60 * 1000;
 const FILE_OP_TIMEOUT_MS = 30_000;
 const HANDOFF_TIMEOUT_MS = 120_000;
 
@@ -2064,6 +2067,18 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     const state = this.loadState();
 
     if (!state?.codespaceName || state.lifecycle === "stopped" || state.lifecycle === "none") {
+      return;
+    }
+
+    // Booting is not idleness: a Codespace still coming up gets until the boot deadline for its
+    // runner to dial in (its hello arms a fresh idle alarm). One bounded re-arm, never more: a
+    // runner that has not arrived by then is not coming, and the machine is stopped.
+    const bootDeadline = (state.startRequestedAt ?? 0) + BOOT_GRACE_MS;
+
+    if (state.lifecycle === "starting" && !this.isConnected(state) && Date.now() < bootDeadline) {
+      await this.ctx.storage.setAlarm(bootDeadline);
+      logCostEvent({ event: "runner.alarm.skipped", objectId: this.ctx.id.toString(), origin: "alarm", terminalReason: "booting", nextAlarmAt: new Date(bootDeadline).toISOString() });
+
       return;
     }
 
