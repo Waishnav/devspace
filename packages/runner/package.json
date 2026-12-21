@@ -7,9 +7,6 @@
   "engines": {
     "node": ">=22.19"
   },
-  "bin": {
-    "devspace-runner": "./dist/devspace-runner.mjs"
-  },
   "exports": {
     "./bundle": {
       "types": "./bundle.d.ts",
