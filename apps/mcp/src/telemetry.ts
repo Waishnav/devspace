@@ -85,6 +85,20 @@ export type RoutingEvent =
       readonly workspaceId: string;
     };
 
+/** What a non-label value is recorded as. */
+export const OTHER_LABEL = "<other>";
+
+const PLAIN_LABEL = /^[A-Za-z0-9._-]{1,32}$/;
+
+/**
+ * A caller-chosen name (a binary, a verify target) as a telemetry label: kept only
+ * when it is a plain identifier, otherwise the fixed placeholder, so free text
+ * never reaches an event.
+ */
+export function toLabel(text: string): string {
+  return PLAIN_LABEL.test(text) ? text : OTHER_LABEL;
+}
+
 export function logRoutingEvent(payload: RoutingEvent): void {
   console.log(JSON.stringify({ timestamp: new Date().toISOString(), origin: "mcp", ...payload }));
 }

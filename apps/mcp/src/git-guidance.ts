@@ -43,6 +43,18 @@ function stripGlobalOptions(args: ReadonlyArray<string>): ReadonlyArray<string> 
   return args.slice(index);
 }
 
+/**
+ * Real `git log` flags the workspace git does not implement. Telemetry names a
+ * refused flag only when it is one of these; any other text is `git log <unknown flag>`.
+ */
+const KNOWN_LOG_FLAGS = new Set([
+  ...["-p", "-u", "-S", "-G", "-L", "-g", "-i", "-E", "-F", "-z"],
+  ...["--patch", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--follow", "--graph", "--all"],
+  ...["--since", "--until", "--after", "--before", "--author", "--committer", "--grep", "--reverse", "--merges"],
+  ...["--no-merges", "--first-parent", "--decorate", "--abbrev-commit", "--date", "--max-count", "--skip", "--branches"],
+  ...["--remotes", "--tags", "--cherry-pick", "--left-right", "--full-history", "--diff-filter", "--relative-date", "--no-patch"],
+]);
+
 /** A flag without any glued value: `--grep=x` -> `--grep`, `-Sfoo` -> `-S`. */
 function flagName(arg: string): string {
   return arg.startsWith("--") ? (arg.split("=")[0] ?? arg) : arg.slice(0, 2);
@@ -76,7 +88,7 @@ async function logGuidance(rest: ReadonlyArray<string>, ctx: GitGuidanceContext)
       if (!isSupportedLogFlag(arg)) {
         return {
           // The flag name only, never its value.
-          form: `git log ${flagName(arg)}`,
+          form: KNOWN_LOG_FLAGS.has(flagName(arg)) ? `git log ${flagName(arg)}` : "git log <unknown flag>",
           message: `${unsupported}; ${arg} is not available. Use git diff for your changes, or ${history} for a file's history.`,
         };
       }

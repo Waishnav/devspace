@@ -9,7 +9,7 @@ import { createGitHubGateway, isPullRequestCreate, unsupportedGhForm } from "@de
 import { and, count, eq, gte } from "drizzle-orm";
 import { Effect } from "effect";
 import type { WorkerEnv } from "./env.ts";
-import { logCostEvent, logRoutingEvent, type CallSignal } from "./telemetry.ts";
+import { logCostEvent, logRoutingEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 
 const SHELL_OPERATOR_PATTERN = /[|&;<>`\n]|\$\(/;
@@ -369,8 +369,8 @@ async function executeWorkerCommand(
     event: "verify.started",
     organizationId: params.principal.organizationId,
     workspaceId: params.workspaceId,
-    // A target name such as `typecheck`; bounded because the model chooses it.
-    target: targetArg.slice(0, 64),
+    // A target name such as `typecheck`; anything else the model typed becomes a placeholder.
+    target: toLabel(targetArg),
   });
   const currentFilesMap = new Map<string, string>();
 

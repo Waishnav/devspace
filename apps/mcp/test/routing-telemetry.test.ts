@@ -2,14 +2,16 @@ import { env, exports } from "cloudflare:workers";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { tryExecuteWorkerCommand } from "../src/worker-commands.ts";
 import { buildWorkspaceDoName } from "../src/workspace-rpc.ts";
 
 // The dev-token principal (see resolvePrincipal).
 const ORG = "org_local_dev";
 const DEV_TOKEN = "dev-test-token-123";
 
-// Appears in arguments of every call; it must never reach an event.
-const MARKER = "zq9marker";
+// Appears in arguments, paths, flag names, command names and verify targets; it must
+// never reach an event. `+` is outside the label alphabet, so no label rule admits it.
+const MARKER = "zq9+marker";
 
 type ToolArgs = Readonly<Record<string, string>>;
 
@@ -45,6 +47,16 @@ const CALLS: ReadonlyArray<CallSpec> = [
   // A call that needs a machine is machine_needed whatever else it ran into.
   bash(`git grep ${MARKER}; tsc --noEmit ${MARKER}`, { class: "machine_needed", binary: "tsc" }),
   bash("devspace verify typecheck", { class: "verify" }),
+  bash(`devspace verify ${MARKER}`, { class: "verify" }),
+  // Unknown flag names are text the caller chose: logged as a fixed label.
+  bash(`rg --${MARKER}=1 x src`, { class: "unsupported", family: "rg", form: "rg <unknown flag>" }),
+  bash(`git log --${MARKER}=1`, { class: "unsupported", family: "git", form: "git log <unknown flag>" }),
+  // A binary the edge shell does not have needs a machine, listed or not.
+  bash("node -e 1", { class: "machine_needed", binary: "node" }),
+  bash(`ls src && eslint ${MARKER}`, { class: "machine_needed", binary: "eslint" }),
+  bash(`${MARKER} --version`, { class: "machine_needed", binary: "<other>" }),
+  // A missing script path stays an ordinary error.
+  bash(`./${MARKER}.sh`, { class: "edge" }),
   {
     tool: "write",
     args: (id) => ({ workspace_id: id, path: "src/new.ts", content: `export const v = "${MARKER}";\n` }),
@@ -193,7 +205,96 @@ describe("routing telemetry", () => {
           expect(await updatedAt(workspaceId)).toBe(before);
         }
       }),
-      { numRuns: 12 },
+      // The first run covers every call kind once, in order.
+      { numRuns: 12, examples: [[CALLS.map((_, index) => index)]] },
+    );
+  });
+
+  it("logs a verify target only as a plain label", async () => {
+    const workspaceId = "ws_tel_verify";
+    await seed(workspaceId);
+
+    const lines: string[] = [];
+    const original = console.log.bind(console);
+
+    vi.spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
+      const line = z.string().safeParse(parts[0]);
+
+      if (line.success && line.data.includes('"event":"verify.')) {
+        lines.push(line.data);
+
+        return;
+      }
+
+      original(...parts);
+    });
+
+    // GitHub is unreachable: the run starts, then fails to push its shadow ref.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 503 }));
+
+    for (const target of [MARKER, "typecheck"]) {
+      await tryExecuteWorkerCommand({
+        env,
+        principal: { userId: "user_local_dev", organizationId: ORG, role: "owner", githubLogin: "dev", githubToken: "ghu_fake" },
+        workspaceId,
+        stub: env.WORKSPACE_DO.getByName(buildWorkspaceDoName(ORG, workspaceId)),
+        command: `devspace verify '${target}'`,
+        operationId: "op_verify",
+      });
+    }
+
+    vi.restoreAllMocks();
+
+    const started = lines.flatMap((line) => {
+      const parsed = z.object({ event: z.literal("verify.started"), target: z.string() }).safeParse(JSON.parse(line));
+
+      return parsed.success ? [parsed.data.target] : [];
+    });
+
+    expect(started).toEqual(["<other>", "typecheck"]);
+
+    for (const line of lines) {
+      expect(line).not.toContain(MARKER);
+    }
+  });
+
+  it("classifies a command as machine_needed exactly when a step runs a binary the edge shell lacks", async () => {
+    const workspaceId = "ws_tel_machine";
+    await seed(workspaceId);
+
+    // Steps that succeed, so every later step of a chain still runs.
+    const provided = fc
+      .constantFrom("echo hi", "ls src", "cat src/app.ts", "wc -l src/app.ts", "true", "rg -c app src")
+      .map((command) => ({ command, missingBinary: null }));
+
+    const missing = fc
+      .oneof(
+        fc.constantFrom("node -e 1", "make build", "eslint src", "deno run x.ts", "ruby -v", "java -version"),
+        fc.stringMatching(/^[a-z][a-z0-9_-]{2,10}$/).map((name) => `zz${name} --flag`),
+      )
+      .map((command) => ({ command, missingBinary: command.split(" ")[0] ?? null }));
+
+    const step = fc.oneof({ arbitrary: provided, weight: 3 }, { arbitrary: missing, weight: 1 });
+
+    await fc.assert(
+      fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 4 }), fc.constantFrom(" ; ", " && ", " | "), async (steps, joiner) => {
+        const firstMissing = steps.find((item) => item.missingBinary !== null)?.missingBinary ?? null;
+        const { events } = captureRoutingEvents();
+
+        await callTool("bash", { workspace_id: workspaceId, command: steps.map((item) => item.command).join(joiner) });
+        vi.restoreAllMocks();
+
+        expect(events).toHaveLength(1);
+
+        const [event] = events;
+
+        if (firstMissing === null) {
+          expect(event?.class).not.toBe("machine_needed");
+        } else {
+          expect({ class: event?.class, binary: event?.binary }).toEqual({ class: "machine_needed", binary: firstMissing });
+        }
+      }),
+      { numRuns: 25 },
     );
   });
 });

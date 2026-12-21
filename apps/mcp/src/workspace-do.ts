@@ -37,7 +37,7 @@ import { Bash, defineCommand, type Command, type IFileSystem } from "just-bash";
 import type { WorkerEnv } from "./env.ts";
 import { unsupportedGitForm } from "./git-guidance.ts";
 import { runRg } from "./rg-shim.ts";
-import { logCostEvent, type CallSignal } from "./telemetry.ts";
+import { logCostEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import type {
   DestroyWorkspaceRpcResult,
   DiffRpcResult,
@@ -96,6 +96,27 @@ function createRedirectCommands(onSignal: (signal: CallSignal) => void): Command
   }
 
   return commands;
+}
+
+/**
+ * just-bash's fixed answer for a name it cannot resolve to a command. A path
+ * (`./run.sh`) fails differently, as "No such file or directory", and stays an
+ * ordinary error.
+ */
+const COMMAND_NOT_FOUND_LINE = /^bash: ([^\s/:]+): command not found$/gm;
+
+/**
+ * A binary the edge shell does not have is a command that needs a machine, listed
+ * or not: give it the heavy-binary redirect and report it. Seen through stderr,
+ * because just-bash offers no command-not-found hook; a step whose stderr is
+ * redirected away is therefore not seen.
+ */
+function redirectMissingBinaries(stderr: string, onSignal: (signal: CallSignal) => void): string {
+  return stderr.replace(COMMAND_NOT_FOUND_LINE, (_line, name: string) => {
+    onSignal({ kind: "machine_needed", binary: toLabel(name) });
+
+    return formatHeavyBinaryRedirect(name, []);
+  });
 }
 
 function toWorkspaceRelativePath(fullPath: string): string | null {
@@ -1461,7 +1482,9 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       return {
         ok: true,
         stdout: result.stdout,
-        stderr: result.stderr,
+        stderr: redirectMissingBinaries(result.stderr, (signal) => {
+          signals.push(signal);
+        }),
         exitCode: result.exitCode,
         signals,
       };
