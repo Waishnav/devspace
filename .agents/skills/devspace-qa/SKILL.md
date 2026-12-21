@@ -7,7 +7,7 @@ description: Reproducible browser and MCP QA for DevSpace v2 feature worktrees. 
 
 ## Invariants
 - Test inside the feature worktree itself. Never check the feature branch out in the primary checkout (`~/personal/devspace`), and only read from it.
-- Use this worktree's exact local origins (`http://127.0.0.1:<port>`) as `pnpm qa:dev` prints them. Ports 7677 and 7678 belong to the primary checkout and are tunneled publicly: never bind them, and never use the tunnel URLs (`*.devspace.run`) or a deployed URL.
+- Use this worktree's exact local origins (`http://127.0.0.1:<port>`) as `pnpm qa:dev` prints them. Ports 7677 and 7678 belong to the primary checkout and are tunneled publicly: never bind them, and never use the tunnel URLs (`*.devspace.run`) or a deployed URL. The one exception is live Codespace QA (section 6), and only when the task explicitly hands you port 7677.
 - Use the synthetic sessions from `qa:browser` and `qa:mcp`, not personal browser state. The `owner` persona is the GitHub-linked user already in the seeded local D1, so GitHub calls use that user's real app user token.
 - Only mutate the fixture repository, `DEVSPACE_QA_REPOSITORY` (default `Waishnav/devspace-test-env`). Read-only use of other repositories, such as `Waishnav/devspace`, is fine.
 - Never print tokens, cookies or secrets, in output, logs or reports.
@@ -52,6 +52,36 @@ pnpm qa:mcp -- run apps/mcp/qa/scenarios/smoke.json                           # 
 pnpm qa:mcp -- run apps/mcp/qa/scenarios/smoke.json --var repo=Waishnav/devspace   # read-only elsewhere
 ```
 Origins default to the seeded ones; `--mcp-url`/`--app-url` must match them. A scenario is `{ name, vars?, steps: [{ tool, args, expect?: { isError?, contains?: [] } }] }`; `{{name}}` fills from `vars`, `--var name=value`, `repo` (the fixture) and `workspace_id` (set by the last `open_workspace`). Read a tool's arguments from `tools` before calling it (for example, `edit` takes `edits: [{ old_text, new_text }]`). Only `list_repos`, `open_workspace`, `read` and `show_changes` run anywhere; every other tool, including any `qa:mcp` does not know yet, is refused unless its `workspace_id` was opened on the fixture earlier in the same run. Evidence, redacted, goes to `qa/mcp/<run-id>/` (`--out <dir>` to change it). `--json` prints a summary. Every QA command takes `--help`.
+
+## 5. Worker REST API (`qa:api`)
+Calls the Worker's REST routes as the `owner` persona, the way the dashboard does, and prints the status and redacted JSON:
+```bash
+pnpm qa:api -- GET /api/repos/Waishnav/devspace-test-env/codespace
+pnpm qa:api -- PATCH /api/repos/Waishnav/devspace-test-env/settings '{"computeMode":"codespace"}'
+pnpm qa:api -- DELETE /api/workspaces/<workspace_id>
+```
+
+## 6. Live Codespace QA
+Codespace mode needs a real Codespace to dial back into this worktree's Worker. Only on the fixture, only when the task says Codespace spend is approved, and only if you were given port 7677.
+1. A user-owned Cloudflare tunnel maps `https://local-mcp.devspace.run` to `localhost:7677`. Never touch `~/.cloudflared` or the tunnel process. Check that nothing listens on 7677 first (`ss -ltnp | grep 7677`).
+2. Keep the Worker on its seeded loopback port, so `qa:mcp`, `qa:api` and the bootstrap (which refuses tunneled requests) keep working. Append to `apps/mcp/.dev.vars`, and remove these lines afterwards:
+   ```
+   RUNNER_WS_URL=wss://local-mcp.devspace.run/api/runner/ws
+   CODESPACES_ENABLED=true
+   AUTONOMOUS_JOBS_ENABLED=true   # only to test the idle alarm
+   ```
+3. `pnpm qa:dev` (it builds the runner bundle first), then forward 7677 to the Worker on loopback only: a few lines of `node:net` listening on `127.0.0.1:7677` and `::1:7677`, piping to `127.0.0.1:<mcp-port>`, kept in your scratchpad. Check `curl https://local-mcp.devspace.run/health` and `curl -I https://local-mcp.devspace.run/runner/devspace-runner.mjs`.
+4. `pnpm qa:api -- PATCH .../settings '{"computeMode":"codespace","codespaceMachine":"basicLinux32gb"}'`. Settings such as idle minutes apply at the Codespace's next start.
+5. Drive it through `qa:mcp`. A tool call waits about 20 seconds; while the Codespace boots it answers "Waking ... Nothing has run yet": run the same call again. A new Codespace takes about a minute to its runner, a stopped one about 40 seconds. Commands that outlast the wait return `devspace exec --resume <exec_id>`. Timings are in the Worker log as `codespace.wake`, `codespace.handoff_in`, `codespace.exec` and `machine.*` lines; `pnpm telemetry:report <log>` reads them.
+6. Editing Worker source hot-reloads wrangler, which drops the runner's WebSocket (it reconnects in seconds) and fails any call in flight. Do not edit mid-step.
+
+Debugging (never the product's path): `gh codespace list`, `gh codespace logs -c <name>`, and `gh codespace ssh -c <name> -- 'tail -50 ~/.devspace-runner/runner.log'` (the bootstrap and runner log). `pkill -f devspace-runner` inside the Codespace kills the runner; run it there, never on this machine.
+
+Clean up always, including after a failure:
+- `pnpm qa:api -- DELETE /api/workspaces/<id>` for each workspace, then `pnpm qa:api -- DELETE /api/repos/Waishnav/devspace-test-env/codespace` (add `'{"discardCodespaceChanges":true}'` if it refuses). This also deletes the `devspace-codespace/runner` branch.
+- `gh codespace list` must be empty; delete a leftover DevSpace Codespace (display name `devspace-runner`) with `gh codespace delete -c <name>`.
+- No `devspace/*`, `devspace-verify/*` or `devspace-codespace/*` branches on the fixture: `gh api repos/Waishnav/devspace-test-env/git/matching-refs/heads/devspace`. A working branch you pushed survives workspace delete by design; delete it with `gh api -X DELETE repos/Waishnav/devspace-test-env/git/refs/heads/<branch>`.
+- Compute mode back to `ci`, your servers and forwarder stopped, port 7677 free, the `.dev.vars` lines removed.
 
 ## Troubleshooting
 Both QA scripts sign in through the Worker's `POST /api/dev/qa/bootstrap`, sending the worktree's secret in the `x-devspace-qa-secret` header.
