@@ -1,4 +1,4 @@
-import { DEVSPACE_DEVCONTAINER_PATH, parseRepoFullName } from "@devspace/core";
+import { DEVSPACE_DEVCONTAINER_PATH, parseRepoFullName, runnerLaunchScript } from "@devspace/core";
 import { createWorkerOctokit } from "@devspace/github";
 import runnerBundle from "@devspace/runner/bundle";
 import { z } from "zod";
@@ -134,17 +134,11 @@ curl -fsSL "$base${RUNNER_BUNDLE_PATH}" -o "$dir/devspace-runner.mjs.tmp" && mv 
   exit 1
 }
 
-if pgrep -f "$dir/devspace-runner.mjs" >/dev/null 2>&1; then
-  echo "[bootstrap] a runner is already running"
-  exit 0
-fi
-
 repo_dir="\${CODESPACE_VSCODE_FOLDER:-/workspaces/\${GITHUB_REPOSITORY#*/}}"
 cd "$repo_dir" || { echo "[bootstrap] no checkout at $repo_dir"; exit 1; }
-DEVSPACE_RUNNER_TOKEN="$GITHUB_TOKEN" DEVSPACE_RUNNER_URL="$ws" DEVSPACE_REPO_DIR="$repo_dir" \\
-  nohup setsid "$node_bin" "$dir/devspace-runner.mjs" </dev/null >>"$log" 2>&1 &
-echo "[bootstrap] runner started (pid $!, $("$node_bin" --version))"
-`;
+export DEVSPACE_RUNNER_TOKEN="$GITHUB_TOKEN" DEVSPACE_RUNNER_URL="$ws" DEVSPACE_REPO_DIR="$repo_dir"
+export DEVSPACE_RUNNER_NODE="$node_bin" DEVSPACE_RUNNER_BUNDLE="$dir/devspace-runner.mjs"
+${runnerLaunchScript()}`;
 }
 
 export function runnerDevcontainer(env: Pick<WorkerEnv, "MCP_PUBLIC_URL" | "RUNNER_WS_URL">): string {
