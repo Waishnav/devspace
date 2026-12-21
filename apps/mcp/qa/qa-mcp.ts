@@ -36,7 +36,7 @@ import {
 const USAGE = `Usage: pnpm qa:mcp -- [options] <command>
 
 Commands:
-  tools                      List the tools the owner sees
+  tools                      List the tools the owner sees, with their argument schemas
   call <tool> [json-args]    Call one tool
   run <scenario.json>        Run a scenario (see apps/mcp/qa/scenarios)
 
@@ -394,7 +394,12 @@ async function main(): Promise<void> {
 
       if (warning) console.log(`Warning: ${warning}`);
 
-      if (command === "tools") console.log(summary.tools.join("\n"));
+      // One line per tool: its name, then the JSON Schema of its arguments.
+      if (command === "tools") {
+        for (const tool of tools.tools) {
+          console.log(`${tool.name} ${JSON.stringify({ properties: tool.inputSchema.properties ?? {}, required: tool.inputSchema.required ?? [] })}`);
+        }
+      }
 
       for (const [index, step] of steps.entries()) {
         console.log(`${step.failures.length === 0 ? "✓" : "✗"} ${step.index}. ${step.name} (${step.durationMs} ms)`);

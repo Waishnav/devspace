@@ -46,21 +46,22 @@ agent-browser --session "$SESSION" close     # close only your own sessions
 ## 4. MCP QA (`qa:mcp`)
 A scripted host: the official MCP SDK client runs the real OAuth flow (discovery, dynamic client registration, authorize with `resource=<mcp url>` and PKCE, consent, token exchange) as the owner, then calls tools.
 ```bash
-pnpm qa:mcp -- tools
+pnpm qa:mcp -- tools                                         # one line per tool: name + argument JSON Schema
 pnpm qa:mcp -- call list_repos '{"limit":50}'
 pnpm qa:mcp -- run apps/mcp/qa/scenarios/smoke.json                           # on the fixture
 pnpm qa:mcp -- run apps/mcp/qa/scenarios/smoke.json --var repo=Waishnav/devspace   # read-only elsewhere
 ```
-Origins default to the seeded ones; `--mcp-url`/`--app-url` must match them. A scenario is `{ name, vars?, steps: [{ tool, args, expect?: { isError?, contains?: [] } }] }`; `{{name}}` fills from `vars`, `--var name=value`, `repo` (the fixture) and `workspace_id` (set by the last `open_workspace`). Tools other than `list_repos`, `open_workspace`, `read` and `show_changes` are refused unless their `workspace_id` was opened on the fixture in the same run. Evidence, redacted, goes to `qa/mcp/<run-id>/`. `--json` prints a summary.
+Origins default to the seeded ones; `--mcp-url`/`--app-url` must match them. A scenario is `{ name, vars?, steps: [{ tool, args, expect?: { isError?, contains?: [] } }] }`; `{{name}}` fills from `vars`, `--var name=value`, `repo` (the fixture) and `workspace_id` (set by the last `open_workspace`). Read a tool's arguments from `tools` before calling it (for example, `edit` takes `edits: [{ old_text, new_text }]`). Only `list_repos`, `open_workspace`, `read` and `show_changes` run anywhere; every other tool, including any `qa:mcp` does not know yet, is refused unless its `workspace_id` was opened on the fixture earlier in the same run. Evidence, redacted, goes to `qa/mcp/<run-id>/` (`--out <dir>` to change it). `--json` prints a summary. Every QA command takes `--help`.
 
 ## Troubleshooting
+Both QA scripts sign in through the Worker's `POST /api/dev/qa/bootstrap`, sending the worktree's secret in the `x-devspace-qa-secret` header.
 - Bootstrap `404`: the Worker is not this worktree's dev server, or it started before `dev:seed` wrote the secret. Restart `pnpm qa:dev`.
 - Bootstrap `403`: the request was not local (it had `cf-ray`, a public `cf-connecting-ip`, or a tunnel hostname). Call the loopback origin directly.
 - "GitHub App is not installed on Waishnav/devspace-test-env": the user has to install the app on the fixture (the message has the link). Do not work around it with another repository for mutations.
 - "No GitHub-linked user" or a rejected token: the user signs in with GitHub once in the primary checkout, then run `pnpm dev:seed --reset`.
 
 ## Production boundary
-The bootstrap route exists only in builds where wrangler's `define` sets `__DEVSPACE_QA_BOOTSTRAP__` true; the `production` environment sets it false, which strips the code from the bundle. `pnpm --filter @devspace/mcp check:qa-boundary` (part of `pnpm lint`) builds both and fails if the production bundle contains it.
+The bootstrap route exists only in builds where wrangler's `define` sets `__DEVSPACE_QA_BOOTSTRAP__` true; the top level (local `wrangler dev`) and the `preview` environment set it true, and `production` sets it false, which strips the code from the bundle. A deployed preview would therefore bundle the bootstrap; its runtime guards (loopback `MCP_PUBLIC_URL`, local request, secret) still apply. `pnpm --filter @devspace/mcp check:qa-boundary` (part of `pnpm lint`) builds both and fails if the production bundle contains it.
 
 ## Report
 State the worktree and commit, the exact origins, the persona, which repository was mutated (if any), and the evidence paths under `qa/`.
