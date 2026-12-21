@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, GitBranch, RefreshCw } from "lucide-react";
+import { CodespaceSyncNotice } from "@/components/CodespaceSyncNotice";
 import { DeleteWorkspaceButton } from "@/components/DeleteWorkspaceButton";
 import { DiffViewer } from "@/components/DiffViewer";
 import { VerifyRunHistory } from "@/components/VerifyRunHistory";
@@ -76,6 +77,14 @@ function WorkspaceDetailRoute() {
       </div>
 
       {meta && <VerifyRunHistory workspaceId={id} />}
+
+      {statusQuery.data && (
+        <CodespaceSyncNotice
+          codespaceHasNewerChanges={statusQuery.data.codespaceHasNewerChanges}
+          syncedAt={statusQuery.data.syncedAt}
+          ownership={statusQuery.data.ownership}
+        />
+      )}
 
       {diff ? (
         <DiffViewer diff={diff} />

@@ -603,7 +603,12 @@ app.get("/api/workspaces/:id/diff", async (c) => {
 
   const filesHeldBy = ownership.ok ? ownership.ownership.owner : "edge";
 
-  return c.json({ ...result.diff, filesHeldBy, codespaceHasNewerChanges: filesHeldBy !== "edge" });
+  return c.json({
+    ...result.diff,
+    filesHeldBy,
+    codespaceHasNewerChanges: filesHeldBy !== "edge",
+    syncedAt: ownership.ok ? ownership.ownership.syncedAt : null,
+  });
 });
 
 app.get("/api/workspaces/:id/status", async (c) => {

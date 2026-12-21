@@ -5,14 +5,14 @@ import { and, eq, sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { Context, Hono } from "hono";
-import { CALL_WAIT_MS, registerRepoRunnerRow, runnerStubFor, startWithin } from "./codespace-routing.ts";
+import { CALL_WAIT_MS, codespacesEnabled, registerRepoRunnerRow, runnerStubFor, startWithin } from "./codespace-routing.ts";
 import type { WorkerEnv } from "./env.ts";
-import type { WorkspaceRef } from "./repo-runner-rpc.ts";
+import type { CodespaceOnlyChangesError, WorkspaceRef } from "./repo-runner-rpc.ts";
 import { getOrganizationKind, getRepoSettings, repoKey } from "./repo-settings.ts";
 import { deleteBootstrapRef, ensureBootstrapRef } from "./runner-bootstrap.ts";
 import { logCostEvent } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
-import type { DestroyWorkspaceRpcResult } from "./workspace-rpc.ts";
+import type { DestroyWorkspaceRpcResult, RpcErrorResult } from "./workspace-rpc.ts";
 
 type ResolvePrincipal = (request: Request, env: WorkerEnv) => Promise<AuthenticatedPrincipal | null>;
 
@@ -107,6 +107,15 @@ async function discardRequested(c: AppContext): Promise<boolean> {
   return DiscardBody.safeParse(body).success;
 }
 
+/** An RPC refusal as JSON; a refusal over Codespace-only changes names the workspaces it would discard. */
+function refusal(c: AppContext, result: RpcErrorResult | CodespaceOnlyChangesError): Response {
+  return "codespaceOnlyChanges" in result
+    ? c.json({ error: result.error, codespaceOnlyChanges: result.codespaceOnlyChanges }, result.status)
+    : c.json({ error: result.error }, result.status);
+}
+
+const DISABLED = "Codespaces are turned off on this DevSpace server, so none can be started.";
+
 export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, resolvePrincipal: ResolvePrincipal): void {
   // Status. Reads D1, and asks GitHub once (never starting anything) so a stop DevSpace did not
   // make shows up; a repository that never had a Codespace touches no Durable Object.
@@ -159,6 +168,11 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
       return c.json({ error: "Codespace mode is not enabled for this repository; enable it in the repository settings first." }, 409);
     }
 
+    // Before the bootstrap branch: with Codespaces off, nothing on GitHub may change.
+    if (!codespacesEnabled(c.env)) {
+      return c.json({ error: DISABLED }, 503);
+    }
+
     await registerRepoRunnerRow(c.env, principal.organizationId, principal.userId, repo, settings.codespaceMachine);
     const runner = runnerStubFor(c.env, principal.userId, repo);
 
@@ -186,7 +200,11 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
     }
 
     if (started.status === "stopping") {
-      return c.json({ error: "The Codespace is still shutting down from its last stop; GitHub cannot start it until that finishes. Try again in a moment." }, 409);
+      // `stillStopping` lets the dashboard show this as a wait, not a failure.
+      return c.json(
+        { error: "The Codespace is still shutting down from its last stop; GitHub cannot start it until that finishes. Try again in a moment.", stillStopping: true },
+        409,
+      );
     }
 
     return c.json(started);
@@ -224,6 +242,11 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
       return c.json({ error: "Codespace mode is not enabled for this repository; enable it in the repository settings first." }, 409);
     }
 
+    // Before the bootstrap branch: with Codespaces off, nothing on GitHub may change.
+    if (!codespacesEnabled(c.env)) {
+      return c.json({ error: DISABLED }, 503);
+    }
+
     const bootstrap = await ensureBootstrapRef(c.env, principal.githubToken, repo);
 
     if (!bootstrap.ok) {
@@ -247,7 +270,7 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
       workspaces: await knownWorkspaces(c.env, principal.organizationId, principal.userId, repo),
     });
 
-    return rebuilt.ok ? c.json(rebuilt) : c.json({ error: rebuilt.error }, rebuilt.status);
+    return rebuilt.ok ? c.json(rebuilt) : refusal(c, rebuilt);
   });
 
   app.delete("/api/repos/:owner/:name/codespace", async (c) => {
@@ -272,7 +295,7 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
     });
 
     if (!destroyed.ok) {
-      return c.json({ error: destroyed.error }, destroyed.status);
+      return refusal(c, destroyed);
     }
 
     // The bootstrap branch only exists to create a Codespace from.

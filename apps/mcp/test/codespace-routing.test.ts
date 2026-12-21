@@ -345,8 +345,11 @@ describe("routing laws", () => {
               expect(diff.status).toBe(200);
               expect(status.status).toBe(200);
               // SAFETY: the diff route returns the edge diff plus the ownership fields.
-              const body = (await diff.json()) as { filesHeldBy: string; codespaceHasNewerChanges: boolean };
+              const body = (await diff.json()) as { filesHeldBy: string; codespaceHasNewerChanges: boolean; syncedAt: string | null };
               expect(body.codespaceHasNewerChanges).toBe(heldBy === "codespace");
+              // Both dashboard views date the last sync-back the same way.
+              // SAFETY: the status route returns the same ownership fields.
+              expect(body.syncedAt).toBe(((await status.json()) as { syncedAt: string | null }).syncedAt);
               break;
             }
           }

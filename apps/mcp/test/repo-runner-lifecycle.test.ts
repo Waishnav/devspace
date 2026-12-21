@@ -228,6 +228,8 @@ describe("WorkspaceDO's marker is the truth; the runner's rows are a cache", () 
           expect(gentle.ok, `${label}: ${gentle.ok ? "" : gentle.error}`).toBe(!codespaceOnly);
 
           if (!gentle.ok) {
+            // The refusal names exactly what a forced destroy would discard.
+            expect("codespaceOnlyChanges" in gentle && gentle.codespaceOnlyChanges, label).toEqual([workspaceId]);
             const forced = await stub.destroyCodespace({ userId: user.userId, repo: REPO, githubToken: user.appToken, force: true, workspaces: [{ organizationId: ORG, workspaceId }] });
             expect(forced.ok, label).toBe(true);
           }
