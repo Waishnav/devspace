@@ -1,24 +1,21 @@
 import {
   DEVSPACE_VERIFY_WORKFLOW_PATH,
   GitHubApiError,
-  MAX_CI_LOG_BYTES,
   MAX_HYDRATED_BLOB_BYTES,
   MAX_HYDRATED_FILES,
   MAX_HYDRATED_TOTAL_BYTES,
   MAX_VERIFY_DIRTY_FILES,
-  MAX_VERIFY_WAIT_SECONDS,
   detectRepoSetupState,
-  distillCiLog,
   parseRepoFullName,
   type GhRpcRequest,
   type GhRpcResult,
   type RepoSummary,
   type VerifyRunResult,
-  type VerifyRunState,
 } from "@devspace/core";
 import { Effect } from "effect";
-import { Octokit } from "octokit";
+import { Octokit, RequestError } from "octokit";
 import { runGhRpcCommand } from "./gh-rpc.ts";
+import { createVerifyOperations, type PollOptions, type ShadowRefCleanup, type VerifyClock } from "./verify.ts";
 import type {
   GitHubGateway,
   HydratedRepoSnapshot,
@@ -101,30 +98,55 @@ function toGitHubError(operation: string, cause: Error | string): GitHubApiError
   return new GitHubApiError({ operation, message });
 }
 
-function mapConclusionToState(status: string | null, conclusion: string | null): VerifyRunState {
-  if (status === "completed") {
-    if (conclusion === "success") {
-      return "passed";
-    }
-
-    if (conclusion === "cancelled") {
-      return "cancelled";
-    }
-
-    return "failed";
+/** GitHub's 422 messages for a ref write that raced another writer. */
+function refWriteConflict(err: Error | string): "missing" | "exists" | null {
+  if (!(err instanceof RequestError) || err.status !== 422) {
+    return null;
   }
 
-  if (status === "in_progress") {
-    return "in_progress";
+  if (/reference does not exist/i.test(err.message)) {
+    return "missing";
   }
 
-  return "queued";
+  return /reference already exists/i.test(err.message) ? "exists" : null;
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
+/**
+ * Points a branch at `sha`, creating it when it does not exist. Concurrent writers race between
+ * "update says missing" and "create says exists"; each answer means the other call applies, so the
+ * write retries that way a bounded number of times. Any other error surfaces as itself.
+ */
+async function setBranchWith(
+  octokit: Octokit,
+  repo: { readonly owner: string; readonly name: string },
+  branch: string,
+  sha: string,
+  force: boolean,
+): Promise<void> {
+  const update = () => octokit.rest.git.updateRef({ owner: repo.owner, repo: repo.name, ref: `heads/${branch}`, sha, force });
+  const create = () => octokit.rest.git.createRef({ owner: repo.owner, repo: repo.name, ref: `refs/heads/${branch}`, sha });
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await update();
+
+      return;
+    } catch (err) {
+      if (refWriteConflict(err instanceof Error ? err : String(err)) !== "missing" || attempt >= 2) {
+        throw err;
+      }
+    }
+
+    try {
+      await create();
+
+      return;
+    } catch (err) {
+      if (refWriteConflict(err instanceof Error ? err : String(err)) !== "exists" || attempt >= 2) {
+        throw err;
+      }
+    }
+  }
 }
 
 /**
@@ -137,8 +159,16 @@ export function createWorkerOctokit(token: string): Octokit {
   return new Octokit({ auth: token, throttle: { enabled: false }, retry: { enabled: false } });
 }
 
-export function createGitHubGateway(token: string): GitHubGateway {
+export function createGitHubGateway(token: string, options: { readonly clock?: VerifyClock } = {}): GitHubGateway {
   const octokit = createWorkerOctokit(token);
+  const verify = createVerifyOperations(octokit, options.clock);
+
+  const setBranch = (
+    repo: { readonly owner: string; readonly name: string },
+    branch: string,
+    sha: string,
+    force: boolean,
+  ) => setBranchWith(octokit, repo, branch, sha, force);
 
   // A GitHub App user token (ghu_) can read every public repo the user can, but can
   // only write where the app is installed. Installations are the source of truth
@@ -348,7 +378,7 @@ export function createGitHubGateway(token: string): GitHubGateway {
           }
         }
 
-        const setupState = detectRepoSetupState(allPaths);
+        const setupState = detectRepoSetupState(allPaths, files.get(DEVSPACE_VERIFY_WORKFLOW_PATH));
 
         return {
           repo: parsed.fullName,
@@ -419,40 +449,31 @@ export function createGitHubGateway(token: string): GitHubGateway {
           });
         }
 
-        const createdTree = await octokit.rest.git.createTree({
-          owner: parsed.owner,
-          repo: parsed.name,
-          base_tree: baseCommit.data.tree.sha,
-          tree: treeEntries,
-        });
+        // GitHub rejects a tree with no entries ("Invalid tree info"); a clean workspace reuses the
+        // base tree, still as a new commit so the shadow ref always points at a verify commit.
+        const treeSha =
+          treeEntries.length === 0
+            ? baseCommit.data.tree.sha
+            : (
+                await octokit.rest.git.createTree({
+                  owner: parsed.owner,
+                  repo: parsed.name,
+                  base_tree: baseCommit.data.tree.sha,
+                  tree: treeEntries,
+                })
+              ).data.sha;
 
         const createdCommit = await octokit.rest.git.createCommit({
           owner: parsed.owner,
           repo: parsed.name,
           message: input.commitMessage,
-          tree: createdTree.data.sha,
+          tree: treeSha,
           parents: [input.baseSha],
         });
 
         const cleanBranch = input.targetRef.replace(/^refs\/heads\//, "");
-        const fullRef = `refs/heads/${cleanBranch}`;
 
-        try {
-          await octokit.rest.git.updateRef({
-            owner: parsed.owner,
-            repo: parsed.name,
-            ref: `heads/${cleanBranch}`,
-            sha: createdCommit.data.sha,
-            force: input.force ?? true,
-          });
-        } catch {
-          await octokit.rest.git.createRef({
-            owner: parsed.owner,
-            repo: parsed.name,
-            ref: fullRef,
-            sha: createdCommit.data.sha,
-          });
-        }
+        await setBranch(parsed, cleanBranch, createdCommit.data.sha, input.force ?? true);
 
         return {
           commitSha: createdCommit.data.sha,
@@ -462,169 +483,27 @@ export function createGitHubGateway(token: string): GitHubGateway {
       catch: (err) => toGitHubError("pushChangesToRef", err instanceof Error ? err : String(err)),
     });
 
-  const fetchDistilledFailureLog = async (owner: string, repo: string, runId: number): Promise<string> => {
-    const jobs = await octokit.rest.actions.listJobsForWorkflowRun({ owner, repo, run_id: runId });
-    const chunks: string[] = [];
-
-    for (const job of jobs.data.jobs) {
-      if (job.conclusion !== "failure") {
-        continue;
-      }
-
-      try {
-        const logResp = await octokit.rest.actions.downloadJobLogsForWorkflowRun({
-          owner,
-          repo,
-          job_id: job.id,
-        });
-
-        const rawLog = String(logResp.data);
-        const boundedLog = rawLog.length > MAX_CI_LOG_BYTES ? rawLog.slice(-MAX_CI_LOG_BYTES) : rawLog;
-        chunks.push(`### ${job.name}\n${distillCiLog(boundedLog, { maxLines: 28 })}`);
-      } catch {
-        chunks.push(`### ${job.name}\n(failed job log unavailable)`);
-      }
-
-      if (chunks.length >= 2) {
-        break;
-      }
-    }
-
-    return chunks.length > 0 ? chunks.join("\n\n") : "(no failed job logs found)";
-  };
+  const verifyShadowRef = (input: VerifyDispatchInput): Effect.Effect<VerifyRunResult, GitHubApiError> =>
+    Effect.tryPromise({
+      try: () => verify.verifyShadowRef(input),
+      catch: (err) => toGitHubError("verifyShadowRef", err instanceof Error ? err : String(err)),
+    });
 
   const pollVerifyRun = (
     repoFullName: string,
     runId: string,
     waitSeconds: number,
+    pollOptions?: PollOptions,
   ): Effect.Effect<VerifyRunResult, GitHubApiError> =>
     Effect.tryPromise({
-      try: async () => {
-        const parsed = parseRepoFullName(repoFullName);
-
-        if (!parsed) {
-          throw new Error(`Invalid repo "${repoFullName}"`);
-        }
-
-        const numericRunId = Number(runId);
-
-        if (!Number.isInteger(numericRunId) || numericRunId <= 0) {
-          throw new Error(`Invalid GitHub Actions run ID "${runId}"`);
-        }
-
-        const startedAt = Date.now();
-        const deadline = startedAt + Math.max(0, Math.min(waitSeconds, MAX_VERIFY_WAIT_SECONDS)) * 1000;
-
-        while (true) {
-          const runResp = await octokit.rest.actions.getWorkflowRun({
-            owner: parsed.owner,
-            repo: parsed.name,
-            run_id: numericRunId,
-          });
-
-          const run = runResp.data;
-          const state = mapConclusionToState(run.status, run.conclusion);
-          const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
-
-          if (state === "passed" || state === "failed" || state === "cancelled" || Date.now() >= deadline) {
-            const distilledLog =
-              state === "failed"
-                ? await fetchDistilledFailureLog(parsed.owner, parsed.name, numericRunId)
-                : undefined;
-
-            return {
-              runId: String(run.id),
-              status: state,
-              shadowRef: run.head_branch ?? "",
-              commitSha: run.head_sha,
-              workflowName: run.name ?? "GitHub Actions",
-              target: "all",
-              htmlUrl: run.html_url,
-              summary:
-                state === "passed"
-                  ? `CI passed (${run.name ?? "workflow"}).`
-                  : state === "failed"
-                    ? `CI failed (${run.name ?? "workflow"}). See distilled errors below.`
-                    : `CI is still ${state} after ${elapsedSeconds}s. Resume with: devspace verify --resume ${run.id}`,
-              distilledLog,
-              elapsedSeconds,
-            };
-          }
-
-          await sleepMs(3000);
-        }
-      },
+      try: () => verify.pollVerifyRun(repoFullName, runId, waitSeconds, pollOptions),
       catch: (err) => toGitHubError("pollVerifyRun", err instanceof Error ? err : String(err)),
     });
 
-  const verifyShadowRef = (input: VerifyDispatchInput): Effect.Effect<VerifyRunResult, GitHubApiError> =>
+  const deleteShadowRef = (repoFullName: string, shadowRef: string): Effect.Effect<ShadowRefCleanup, GitHubApiError> =>
     Effect.tryPromise({
-      try: async () => {
-        const parsed = parseRepoFullName(input.repo);
-
-        if (!parsed) {
-          throw new Error(`Invalid repo "${input.repo}"`);
-        }
-
-        const startedAt = Date.now();
-        const workflowFile = DEVSPACE_VERIFY_WORKFLOW_PATH.split("/").pop() ?? "devspace-verify.yml";
-
-        if (input.hasDevspaceWorkflow) {
-          const repoMeta = await octokit.rest.repos.get({ owner: parsed.owner, repo: parsed.name });
-          await octokit.rest.actions.createWorkflowDispatch({
-            owner: parsed.owner,
-            repo: parsed.name,
-            workflow_id: workflowFile,
-            ref: repoMeta.data.default_branch,
-            inputs: {
-              ref: input.shadowRef,
-              target: input.target,
-            },
-          });
-        }
-
-        const deadline = startedAt + Math.max(3, Math.min(input.waitSeconds, MAX_VERIFY_WAIT_SECONDS)) * 1000;
-        let matchedRunId: number | null = null;
-
-        while (Date.now() <= deadline) {
-          const runsResp = await octokit.rest.actions.listWorkflowRunsForRepo({
-            owner: parsed.owner,
-            repo: parsed.name,
-            per_page: 10,
-          });
-
-          for (const run of runsResp.data.workflow_runs) {
-            if (run.head_sha === input.commitSha || run.head_branch === input.shadowRef) {
-              matchedRunId = run.id;
-              break;
-            }
-          }
-
-          if (matchedRunId !== null) {
-            const remainingSeconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-
-            return Effect.runPromise(pollVerifyRun(input.repo, String(matchedRunId), remainingSeconds));
-          }
-
-          await sleepMs(2500);
-        }
-
-        const fallbackStatus: VerifyRunState = input.hasDevspaceWorkflow ? "queued" : "no_ci";
-
-        return {
-          runId: "pending",
-          status: fallbackStatus,
-          shadowRef: input.shadowRef,
-          commitSha: input.commitSha,
-          workflowName: input.hasDevspaceWorkflow ? workflowFile : "none",
-          target: input.target,
-          summary: input.hasDevspaceWorkflow
-            ? `Pushed ${input.shadowRef} (${input.commitSha.slice(0, 8)}) and dispatched ${workflowFile}; run is still queueing on GitHub Actions.`
-            : `Pushed ${input.shadowRef} (${input.commitSha.slice(0, 8)}), but no CI workflow triggered. Run the devspace-setup skill to add .github/workflows/devspace-verify.yml.`,
-          elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
-        };
-      },
-      catch: (err) => toGitHubError("verifyShadowRef", err instanceof Error ? err : String(err)),
+      try: () => verify.deleteShadowRef(repoFullName, shadowRef),
+      catch: (err) => toGitHubError("deleteShadowRef", err instanceof Error ? err : String(err)),
     });
 
   const executeGh = (request: GhRpcRequest): Effect.Effect<GhRpcResult, GitHubApiError> =>
@@ -729,6 +608,7 @@ export function createGitHubGateway(token: string): GitHubGateway {
     pushChangesToRef,
     verifyShadowRef,
     pollVerifyRun,
+    deleteShadowRef,
     executeGh,
     gitLogRemote,
     gitShowRemote,

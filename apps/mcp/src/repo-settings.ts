@@ -181,7 +181,11 @@ export async function recordRepoSetupState(
   setupState: RepoSetupState,
 ): Promise<void> {
   const now = new Date();
-  const detected = { hasDevspaceWorkflow: setupState.hasDevspaceWorkflow };
+
+  const detected = {
+    hasDevspaceWorkflow: setupState.hasDevspaceWorkflow,
+    supportsVerifyCommand: setupState.supportsVerifyCommand,
+  };
 
   await db
     .insert(repo)

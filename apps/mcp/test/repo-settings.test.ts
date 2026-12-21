@@ -252,21 +252,27 @@ describe("repository compute settings", () => {
         });
         await recordRepoSetupState(db, orgA, fullName, {
           hasDevspaceWorkflow: workflow,
+          supportsVerifyCommand: workflow,
+          hasDevspaceDevcontainer: false,
           hasAgentsFile: false,
           workflowPaths: [],
           agentsFiles: [],
         });
 
         const [b] = await listReposWithSettings(db, orgB, [summary(fullName)]);
-        expect(b).toMatchObject({ hasDevspaceWorkflow: false, settings: DEFAULT_REPO_COMPUTE_CONFIG });
+        expect(b).toMatchObject({
+          hasDevspaceWorkflow: false,
+          supportsVerifyCommand: false,
+          settings: DEFAULT_REPO_COMPUTE_CONFIG,
+        });
       }),
       { numRuns: 15 },
     );
   });
 
-  it("hasDevspaceWorkflow reflects what workspace hydration detected, whatever the casing, and never resets settings", async () => {
+  it("detected setup state reflects what workspace hydration found, whatever the casing, and never resets settings", async () => {
     const orgId = await seedOrg("personal");
-    const setup = { hasAgentsFile: false, workflowPaths: [], agentsFiles: [] };
+    const setup = { hasAgentsFile: false, hasDevspaceDevcontainer: false, workflowPaths: [], agentsFiles: [] };
 
     const [before] = await listReposWithSettings(db, orgId, [summary("Acme/App")]);
     expect(before?.hasDevspaceWorkflow).toBe(false);
@@ -277,15 +283,15 @@ describe("repository compute settings", () => {
       body: { allowVerifyCommand: false },
       isVisible: visibleOnly("acme/app"),
     });
-    await recordRepoSetupState(db, orgId, "acme/APP", { ...setup, hasDevspaceWorkflow: true });
+    await recordRepoSetupState(db, orgId, "acme/APP", { ...setup, hasDevspaceWorkflow: true, supportsVerifyCommand: true });
 
     const [after] = await listReposWithSettings(db, orgId, [summary("Acme/App"), summary("acme/other")]);
-    expect(after).toMatchObject({ fullName: "Acme/App", hasDevspaceWorkflow: true });
+    expect(after).toMatchObject({ fullName: "Acme/App", hasDevspaceWorkflow: true, supportsVerifyCommand: true });
     expect(after?.settings).toEqual({ ...DEFAULT_REPO_COMPUTE_CONFIG, allowVerifyCommand: false });
 
-    await recordRepoSetupState(db, orgId, "Acme/App", { ...setup, hasDevspaceWorkflow: false });
+    await recordRepoSetupState(db, orgId, "Acme/App", { ...setup, hasDevspaceWorkflow: false, supportsVerifyCommand: false });
     const [removed] = await listReposWithSettings(db, orgId, [summary("Acme/App")]);
-    expect(removed?.hasDevspaceWorkflow).toBe(false);
+    expect(removed).toMatchObject({ hasDevspaceWorkflow: false, supportsVerifyCommand: false });
     expect(removed?.settings.allowVerifyCommand).toBe(false);
   });
 });

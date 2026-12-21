@@ -16,7 +16,10 @@ const HIGH_SIGNAL_PATTERNS: ReadonlyArray<RegExp> = [
   /Command failed with exit code \d+/i,
   /Process completed with exit code [1-9]\d*/i,
   /^\s*at\s+.*:\d+:\d+/,
-  /\S+\.(ts|tsx|js|jsx|py|rs|go|css|json):\d+(:\d+)?/,
+  /\S+\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|rs|go|css|json):\d+(:\d+)?/,
+  // TAP (node --test, tap, ...): the failing test's name and its assertion fields.
+  /^not ok \d+\b/,
+  /^\s*(actual|expected|operator|location):\s/,
 ];
 
 const NOISE_PATTERNS: ReadonlyArray<RegExp> = [
@@ -29,6 +32,7 @@ const NOISE_PATTERNS: ReadonlyArray<RegExp> = [
   /^Post job cleanup/,
   /^Cleaning up orphan processes/,
   /^Complete job name:/,
+  /^\[command\]/,
 ];
 
 export interface DistillLogOptions {
@@ -127,4 +131,36 @@ export function distillCiLog(rawLog: string, options?: DistillLogOptions): strin
   tailLines.reverse();
 
   return tailLines.length > 0 ? tailLines.join("\n") : "(empty CI log)";
+}
+
+/**
+ * The last lines a `devspace verify --cmd` command printed, from a GitHub Actions job log. A step's
+ * output starts after the `##[endgroup]` closing its `##[group]Run ...` header and ends where the
+ * next step's header (or job cleanup) begins. The command step is the one whose script runs
+ * `$DEVSPACE_CMD`. Returns null when the log has no such step.
+ */
+export function extractCommandOutputTail(rawLog: string, maxLines = 30): string | null {
+  const lines = rawLog.split("\n").map(cleanLogLine);
+  const header = lines.findIndex((line) => line.startsWith("##[group]Run ") && line.includes("$DEVSPACE_CMD"));
+
+  if (header === -1) {
+    return null;
+  }
+
+  const endGroup = lines.findIndex((line, index) => index > header && line.startsWith("##[endgroup]"));
+  const start = endGroup === -1 ? header + 1 : endGroup + 1;
+
+  const nextStep = lines.findIndex(
+    (line, index) => index >= start && (line.startsWith("##[group]Run ") || line.startsWith("Post job cleanup")),
+  );
+
+  const output = lines.slice(start, nextStep === -1 ? lines.length : nextStep);
+
+  while (output.length > 0 && (output.at(-1) ?? "").trim().length === 0) {
+    output.pop();
+  }
+
+  const tail = output.slice(-maxLines).map((line) => (line.length > 220 ? `${line.slice(0, 217)}...` : line));
+
+  return tail.length > 0 ? tail.join("\n") : "(the command printed nothing)";
 }

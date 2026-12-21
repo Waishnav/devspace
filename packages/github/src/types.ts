@@ -8,6 +8,7 @@ import type {
   VerifyRunResult,
 } from "@devspace/core";
 import type { Effect } from "effect";
+import type { PollOptions, ShadowRefCleanup } from "./verify.ts";
 
 export interface HydratedRepoSnapshot {
   readonly repo: string;
@@ -40,6 +41,8 @@ export interface VerifyDispatchInput {
   readonly commitSha: string;
   readonly target: string;
   readonly hasDevspaceWorkflow: boolean;
+  /** From `--cmd`; sent as the workflow's `command` input. Callers check the workflow declares it. */
+  readonly command?: string;
   readonly waitSeconds: number;
 }
 
@@ -64,7 +67,10 @@ export interface GitHubGateway {
     repoFullName: string,
     runId: string,
     waitSeconds: number,
+    options?: PollOptions,
   ) => Effect.Effect<VerifyRunResult, GitHubApiError>;
+  /** Deletes a `devspace-verify/*` shadow branch; succeeds when it is already gone. */
+  readonly deleteShadowRef: (repoFullName: string, shadowRef: string) => Effect.Effect<ShadowRefCleanup, GitHubApiError>;
   readonly executeGh: (request: GhRpcRequest) => Effect.Effect<GhRpcResult, GitHubApiError>;
   readonly gitLogRemote: (
     repoFullName: string,

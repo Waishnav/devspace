@@ -152,9 +152,13 @@ export type MetadataRpcResult =
   | RpcErrorResult;
 
 export type DestroyWorkspaceRpcResult =
+  | { readonly ok: true; readonly deleted: false }
   | {
       readonly ok: true;
-      readonly deleted: boolean;
+      readonly deleted: true;
+      /** What the caller needs to clean up the workspace's shadow branch after the wipe. */
+      readonly repo: string;
+      readonly userId: string;
     }
   | RpcErrorResult;
 
