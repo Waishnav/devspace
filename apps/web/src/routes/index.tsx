@@ -94,7 +94,7 @@ function OverviewRoute() {
 
       <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Active Edge Workspaces</h2>
+          <h2 className="text-sm font-semibold">Active workspaces</h2>
           <Badge variant="outline" className="font-mono">
             {workspaces.length} total
           </Badge>

@@ -281,7 +281,7 @@ function PhaseDetail({
       case "not_created":
         return "None yet. The first command that needs a machine creates one on your GitHub account (about a minute), or warm it up now.";
       case "starting":
-        return "Billing has started; usually ready in under a minute.";
+        return "Billing has started; usually ready in about a minute.";
       case "running":
         return `Billing per minute; ${autoStopText(status.idleStopAt, settings.codespaceIdleMinutes, now)}.`;
       case "stopped":

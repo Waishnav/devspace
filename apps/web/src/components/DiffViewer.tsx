@@ -5,7 +5,7 @@ export function DiffViewer({ diff }: { readonly diff: WorkspaceDiffSummary }) {
   if (diff.files.length === 0) {
     return (
       <div className="rounded-xl border border-border bg-card p-6 text-center text-sm text-muted-foreground">
-        Working tree is clean — no uncommitted VFS changes yet.
+        No changes yet.
       </div>
     );
   }
