@@ -1,5 +1,5 @@
 import type { GitHubApiError } from "@devspace/core";
-import { createCodespacesClient, type CodespacesClient } from "@devspace/github";
+import { createCodespacesClient, createWorkerOctokit, type CodespacesClient } from "@devspace/github";
 import { Effect } from "effect";
 import { z } from "zod";
 
@@ -23,22 +23,14 @@ export const githubCodespacesPort: CodespacesPort = {
       return null;
     }
 
-    const response = await fetch("https://api.github.com/user", {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "devspace-mcp",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-    });
+    try {
+      const user = GitHubUser.safeParse((await createWorkerOctokit(token).rest.users.getAuthenticated()).data);
 
-    if (!response.ok) {
+      return user.success ? user.data.id : null;
+    } catch {
+      // Any refusal (401, 403, network) means the token does not authenticate a runner.
       return null;
     }
-
-    const user = GitHubUser.safeParse(await response.json());
-
-    return user.success ? user.data.id : null;
   },
 };
 

@@ -6,6 +6,7 @@ const migrations = await readD1Migrations(new URL("../../packages/db/migrations"
 // Codespace mode's laws need flag combinations, and flags are bindings fixed per runtime,
 // so each combination is its own project. Everything else runs in the default project.
 const CODESPACES_DISABLED = ["test/codespaces-disabled.test.ts"];
+
 const CODESPACES_ON = [
   "test/repo-runner-do.test.ts",
   "test/runner-auth.test.ts",
