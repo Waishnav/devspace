@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const user = sqliteTable("user", {
   id: text("id").primaryKey(),
@@ -240,6 +240,8 @@ export const githubInstallation = sqliteTable("github_installation", {
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
 });
 
+// `full_name` is stored lowercased: GitHub names are case-insensitive and callers pass whatever
+// casing the user typed. Display names come from GitHub, not from this row.
 export const repo = sqliteTable("repo", {
   id: text("id").primaryKey(),
   organizationId: text("organization_id")
@@ -250,9 +252,39 @@ export const repo = sqliteTable("repo", {
   defaultBranch: text("default_branch").notNull().default("main"),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
   hasDevspaceWorkflow: integer("has_devspace_workflow", { mode: "boolean" }).notNull().default(false),
+  computeMode: text("compute_mode", { enum: ["ci", "codespace"] }).notNull().default("ci"),
+  allowVerifyCommand: integer("allow_verify_command", { mode: "boolean" }).notNull().default(true),
+  supportsVerifyCommand: integer("supports_verify_command", { mode: "boolean" }).notNull().default(false),
+  codespaceMachine: text("codespace_machine", { enum: ["basicLinux32gb", "standardLinux32gb", "premiumLinux"] }).notNull().default("basicLinux32gb"),
+  codespaceIdleMinutes: integer("codespace_idle_minutes").notNull().default(5),
+  codespaceRetentionDays: integer("codespace_retention_days").notNull().default(7),
+  codespaceDailyHoursCap: integer("codespace_daily_hours_cap").notNull().default(8),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
-});
+}, (table) => [uniqueIndex("repo_org_full_name_uidx").on(table.organizationId, table.fullName)]);
+
+export const repoRunner = sqliteTable("repo_runner", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id")
+    .notNull()
+    .references(() => organization.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  repoFullName: text("repo_full_name").notNull(),
+  codespaceName: text("codespace_name"),
+  machine: text("machine").notNull().default("basicLinux32gb"),
+  state: text("state", { enum: ["not_created", "starting", "running", "stopped", "deleted"] })
+    .notNull()
+    .default("not_created"),
+  githubUrl: text("github_url"),
+  lastActiveAt: integer("last_active_at", { mode: "timestamp" }),
+  secondsUsedToday: integer("seconds_used_today").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+}, (table) => [
+  uniqueIndex("repo_runner_org_user_repo_uidx").on(table.organizationId, table.userId, table.repoFullName),
+]);
 
 export const workspace = sqliteTable("workspace", {
   id: text("id").primaryKey(),
@@ -292,4 +324,4 @@ export const verifyRun = sqliteTable("verify_run", {
   distilledLog: text("distilled_log"),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
-});
+}, (table) => [index("verify_run_workspace_created_idx").on(table.workspaceId, table.createdAt)]);

@@ -1,5 +1,10 @@
 import { createAuth, verifyMcpAccessToken } from "@devspace/auth";
-import type { AuthenticatedPrincipal, OrgRole } from "@devspace/core";
+import {
+  canEditRepoComputeSettings,
+  parseRepoFullName,
+  type AuthenticatedPrincipal,
+  type OrgRole,
+} from "@devspace/core";
 import {
   account,
   createDb,
@@ -16,6 +21,13 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { WorkerEnv } from "./env.ts";
 import { createDevSpaceMcpServer } from "./mcp-server.ts";
+import {
+  getOrganizationKind,
+  listReposWithSettings,
+  listWorkspaceVerifyRuns,
+  patchRepoSettings,
+  repoKey,
+} from "./repo-settings.ts";
 import { constantTimeSecretEquals } from "./secrets.ts";
 import { logCostEvent } from "./telemetry.ts";
 import { buildWorkspaceDoName } from "./workspace-rpc.ts";
@@ -222,7 +234,7 @@ app.use(
   "*",
   cors({
     origin: (origin) => origin || "*",
-    allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowHeaders: ["Content-Type", "Authorization", "Mcp-Session-Id", "MCP-Protocol-Version"],
     exposeHeaders: ["Mcp-Session-Id"],
     credentials: true,
@@ -309,6 +321,12 @@ app.all("/mcp", async (c) => {
   return transport.handleRequest(c.req.raw);
 });
 
+// Repository compute settings (docs/v2-plan.md section 5). Rows are keyed by organization and
+// repository; a repository is reachable here only when the caller's GitHub App installations list it.
+function repoListGateway(principal: AuthenticatedPrincipal) {
+  return principal.githubToken ? createGitHubGateway(principal.githubToken) : null;
+}
+
 app.get("/api/repos", async (c) => {
   const principal = await resolvePrincipal(c.req.raw, c.env);
 
@@ -316,18 +334,84 @@ app.get("/api/repos", async (c) => {
     return c.json({ error: "Unauthorized" }, 401);
   }
 
-  if (!principal.githubToken) {
-    return c.json({ repos: [], warning: "No GitHub token linked yet." });
+  const db = createDb(c.env.DB);
+  const organizationKind = await getOrganizationKind(db, principal.organizationId);
+  const canEditSettings = canEditRepoComputeSettings(principal.role, organizationKind);
+  const gateway = repoListGateway(principal);
+
+  if (!gateway) {
+    return c.json({ repos: [], canEditSettings, warning: "No GitHub token linked yet." });
   }
 
-  const gateway = createGitHubGateway(principal.githubToken);
   const exit = await Effect.runPromiseExit(gateway.listRepos(30));
 
   if (exit._tag === "Failure") {
     return c.json({ error: String(exit.cause) }, 502);
   }
 
-  return c.json({ repos: exit.value });
+  return c.json({ repos: await listReposWithSettings(db, principal.organizationId, exit.value), canEditSettings });
+});
+
+app.patch("/api/repos/:owner/:name/settings", async (c) => {
+  const principal = await resolvePrincipal(c.req.raw, c.env);
+
+  if (!principal) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const parsedRepo = parseRepoFullName(`${c.req.param("owner")}/${c.req.param("name")}`);
+
+  if (!parsedRepo) {
+    return c.json({ error: "Invalid repository." }, 400);
+  }
+
+  let body: unknown;
+
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "Request body must be JSON." }, 400);
+  }
+
+  const gateway = repoListGateway(principal);
+
+  const result = await patchRepoSettings(createDb(c.env.DB), {
+    principal,
+    fullName: parsedRepo.fullName,
+    body,
+    isVisible: async (fullName) => {
+      if (!gateway) {
+        return false;
+      }
+
+      // listRepos lists through the user's installations; at most 100 repositories are checked.
+      const repos = await Effect.runPromise(gateway.listRepos(100));
+
+      return repos.some((summary) => repoKey(summary.fullName) === repoKey(fullName));
+    },
+  });
+
+  if (!result.ok) {
+    return c.json({ error: result.error, issues: result.issues }, result.status);
+  }
+
+  return c.json(result.repo);
+});
+
+app.get("/api/workspaces/:id/verify-runs", async (c) => {
+  const principal = await resolvePrincipal(c.req.raw, c.env);
+
+  if (!principal) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const runs = await listWorkspaceVerifyRuns(createDb(c.env.DB), principal.organizationId, c.req.param("id"));
+
+  if (!runs) {
+    return c.json({ error: "Workspace not found." }, 404);
+  }
+
+  return c.json({ runs });
 });
 
 app.get("/api/github/installations", async (c) => {
