@@ -75,7 +75,12 @@ Codespace mode needs a real Codespace to dial back into this worktree's Worker. 
 5. Drive it through `qa:mcp`. A tool call waits about 20 seconds; while the Codespace boots it answers "Waking ... Nothing has run yet": run the same call again. A new Codespace takes about a minute to its runner, a stopped one about 40 seconds. Commands that outlast the wait return `devspace exec --resume <exec_id>`. Timings are in the Worker log as `codespace.wake`, `codespace.handoff_in`, `codespace.exec` and `machine.*` lines; `pnpm telemetry:report <log>` reads them.
 6. Editing Worker source hot-reloads wrangler, which drops the runner's WebSocket (it reconnects in seconds) and fails any call in flight. Do not edit mid-step.
 
-Debugging (never the product's path): `gh codespace list`, `gh codespace logs -c <name>`, and `gh codespace ssh -c <name> -- 'tail -50 ~/.devspace-runner/runner.log'` (the bootstrap and runner log). `pkill -f devspace-runner` inside the Codespace kills the runner; run it there, never on this machine.
+Debugging (never the product's path):
+- `gh codespace list`, `gh codespace logs -c <name>` (the creation log, including the `postStartCommand` run), and `gh codespace ssh -c <name> -- 'tail -50 ~/.devspace-runner/runner.log'` (bootstrap, supervisor and runner lines).
+- Inside the Codespace: the checkout is `/workspaces/<repo>`, worktrees are `/workspaces/<repo>/.devspace/worktrees/<workspace_id>` (state in `.devspace/state.json`), and the runner runs under `bash ~/.devspace-runner/supervise.sh`, which restarts it whenever it exits.
+- To kill the runner, kill it by pid (`ps -eo pid,args | grep devspace-runner.mjs`, then `kill <pid>`): `pkill -f devspace-runner` over `gh codespace ssh` matches the ssh session's own command line and kills that too. Never run `pkill -f` on this machine.
+- `AUTONOMOUS_JOBS_ENABLED`, `CODESPACES_ENABLED` and `RUNNER_WS_URL` from `.dev.vars` print as `(hidden)` in wrangler's startup output (it treats `.dev.vars` as secrets); that is expected, the values apply.
+- What the dashboard sees: `pnpm qa:api -- GET /api/workspaces/<id>/status` (`filesHeldBy`, `ownership.reason`, `ownership.unsynced`), `.../diff` (the last synced state, with `codespaceHasNewerChanges`), and `GET /api/repos/<owner>/<name>/codespace`. None of them starts a Codespace.
 
 Clean up always, including after a failure:
 - `pnpm qa:api -- DELETE /api/workspaces/<id>` for each workspace, then `pnpm qa:api -- DELETE /api/repos/Waishnav/devspace-test-env/codespace` (add `'{"discardCodespaceChanges":true}'` if it refuses). This also deletes the `devspace-codespace/runner` branch.
