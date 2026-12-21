@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "pnpm --filter @devspace/runner build && wrangler dev --port 7677",
+    "dev": "pnpm --filter @devspace/runner build && wrangler dev",
     "build": "pnpm --filter @devspace/runner build && wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit && tsc --noEmit -p qa",
     "test": "pnpm --filter @devspace/runner build && vitest run",

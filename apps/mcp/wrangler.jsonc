@@ -4,6 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-04-01",
   "compatibility_flags": ["nodejs_compat"],
+  // The primary checkout's port (tunneled); `--port` overrides it.
+  "dev": { "port": 7677 },
   // The runner bundle (packages/runner, built first) is served to Codespaces as text.
   "rules": [{ "type": "Text", "globs": ["**/devspace-runner.bundle.txt"], "fallthrough": false }],
   "observability": {
