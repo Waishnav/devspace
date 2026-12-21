@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { Check, Copy, ExternalLink, GitBranch, RefreshCw, TerminalSquare } from "lucide-react";
 import { useState } from "react";
+import { DeleteWorkspaceButton } from "@/components/DeleteWorkspaceButton";
 import { DiffViewer } from "@/components/DiffViewer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -135,8 +136,16 @@ function OverviewRoute() {
                       </Badge>
                     </div>
                     {ws.task && <p className="line-clamp-2 text-xs text-muted-foreground">{ws.task}</p>}
-                    <div className="flex items-center justify-between pt-1">
-                      <span className="font-mono text-[10px] text-muted-foreground">{ws.id}</span>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <span className="flex-1 font-mono text-[10px] text-muted-foreground">{ws.id}</span>
+                      <DeleteWorkspaceButton
+                        workspaceId={ws.id}
+                        onDeleted={() => {
+                          if (selectedWorkspaceId === ws.id) {
+                            setSelectedWorkspaceId(null);
+                          }
+                        }}
+                      />
                       <Link
                         to="/workspaces/$id"
                         params={{ id: ws.id }}

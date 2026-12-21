@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link, createFileRoute } from "@tanstack/react-router";
+import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, GitBranch, RefreshCw } from "lucide-react";
+import { DeleteWorkspaceButton } from "@/components/DeleteWorkspaceButton";
 import { DiffViewer } from "@/components/DiffViewer";
+import { VerifyRunHistory } from "@/components/VerifyRunHistory";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -15,6 +17,7 @@ export const Route = createFileRoute("/workspaces/$id")({
 function WorkspaceDetailRoute() {
   const { id } = Route.useParams();
   const { devToken } = useDevToken();
+  const navigate = useNavigate();
 
   const statusQuery = useQuery({
     queryKey: ["workspace-status", id, devToken],
@@ -50,17 +53,29 @@ function WorkspaceDetailRoute() {
             </p>
           )}
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            void statusQuery.refetch();
-          }}
-        >
-          <RefreshCw />
-          Refresh
-        </Button>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          {meta && (
+            <DeleteWorkspaceButton
+              workspaceId={id}
+              onDeleted={() => {
+                void navigate({ to: "/" });
+              }}
+            />
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              void statusQuery.refetch();
+            }}
+          >
+            <RefreshCw />
+            Refresh
+          </Button>
+        </div>
       </div>
+
+      {meta && <VerifyRunHistory workspaceId={id} />}
 
       {diff ? (
         <DiffViewer diff={diff} />

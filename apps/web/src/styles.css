@@ -23,6 +23,9 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-diff-added: var(--diff-added);
+  --color-diff-removed: var(--diff-removed);
+  --color-diff-hunk: var(--diff-hunk);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-border: var(--sidebar-border);
@@ -55,6 +58,9 @@
   --border: oklch(0.26 0.006 285.823);
   --input: oklch(0.26 0.006 285.823);
   --ring: oklch(0.55 0.015 285.823);
+  --diff-added: oklch(0.77 0.15 163);
+  --diff-removed: oklch(0.72 0.17 13);
+  --diff-hunk: oklch(0.75 0.12 237);
   --sidebar: oklch(0.125 0.005 285.823);
   --sidebar-foreground: oklch(0.92 0.004 285.823);
   --sidebar-border: oklch(0.23 0.006 285.823);
