@@ -116,7 +116,7 @@ export function describeCapabilities(state: WorkspaceComputeState, links: Contra
     lines.push(codespaceLine(state));
     lines.push(
       caps.verify === "ci"
-        ? `- ${verifyLine(state, caps)}. It runs CI on a clean copy: use it before you open a pull request, not to iterate.`
+        ? `- Before you open a pull request, check on a clean copy in CI with ${verifyLine(state, caps)}. Not for iterating.`
         : `- No CI workflow, so \`devspace verify\` cannot check your work: run the tests here before you open a pull request.`,
     );
   } else if (caps.machineCommand === "verify_redirect") {

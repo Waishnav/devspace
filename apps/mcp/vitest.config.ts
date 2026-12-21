@@ -28,6 +28,9 @@ function project(name: string, files: { include: string[]; exclude?: string[] },
           // A second, empty database lets the migration test replay migrations from scratch.
           d1Databases: ["MIGRATION_DB"],
           bindings: {
+            // Pinned so a worktree's seeded .dev.vars (pnpm dev:seed) cannot change response text.
+            APP_URL: "http://localhost:7678",
+            MCP_PUBLIC_URL: "http://localhost:7677",
             BETTER_AUTH_SECRET: "test-secret-key-for-vitest-32chars!",
             GITHUB_CLIENT_ID: "test-gh-client-id",
             GITHUB_CLIENT_SECRET: "test-gh-client-secret",
