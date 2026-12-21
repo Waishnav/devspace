@@ -1,5 +1,11 @@
 import { createDevSpaceAuthClient } from "@devspace/auth/client";
-import type { RepoSummary, WorkspaceDiffSummary, WorkspaceMetadata } from "@devspace/core";
+import type {
+  RepoComputeConfig,
+  RepoComputeConfigPatch,
+  RepoSummary,
+  WorkspaceDiffSummary,
+  WorkspaceMetadata,
+} from "@devspace/core";
 
 export const MCP_BASE_URL =
   import.meta.env.VITE_MCP_URL ?? "http://localhost:7677";
@@ -60,20 +66,115 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return (await response.json()) as HealthResponse;
 }
 
-export async function fetchRepos(devToken: string): Promise<ReadonlyArray<RepoSummary>> {
+/** A repository merged with DevSpace's persisted settings, as GET /api/repos returns it. */
+export interface RepoWithSettings extends RepoSummary {
+  readonly supportsVerifyCommand: boolean;
+  readonly settings: RepoComputeConfig;
+}
+
+export interface ReposResponse {
+  readonly signedIn: boolean;
+  readonly repos: ReadonlyArray<RepoWithSettings>;
+  readonly canEditSettings: boolean;
+  readonly warning?: string;
+  readonly error?: string;
+}
+
+export interface VerifyRunRecord {
+  readonly id: string;
+  readonly target: string;
+  readonly status: string;
+  readonly commitSha: string;
+  readonly shadowRef: string;
+  readonly githubRunId: string | null;
+  readonly htmlUrl: string | null;
+  readonly summary: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+async function readErrorMessage(response: Response): Promise<string> {
+  try {
+    // SAFETY: apps/mcp error responses are { error: string }.
+    const data = (await response.json()) as { readonly error?: string };
+
+    return data.error ?? `Request failed (${response.status})`;
+  } catch {
+    return `Request failed (${response.status})`;
+  }
+}
+
+export async function fetchRepos(devToken: string): Promise<ReposResponse> {
   const response = await fetch(`${MCP_BASE_URL}/api/repos`, {
     credentials: "include",
     headers: buildHeaders(devToken),
   });
 
-  if (!response.ok) {
-    return [];
+  if (response.status === 401) {
+    return { signedIn: false, repos: [], canEditSettings: false };
   }
 
-  // SAFETY: /api/repos returns { repos: RepoSummary[] }.
-  const data = (await response.json()) as { readonly repos?: ReadonlyArray<RepoSummary> };
+  if (!response.ok) {
+    return { signedIn: true, repos: [], canEditSettings: false, error: await readErrorMessage(response) };
+  }
 
-  return data.repos ?? [];
+  // SAFETY: /api/repos returns { repos, canEditSettings, warning? }.
+  const data = (await response.json()) as Omit<ReposResponse, "signedIn">;
+
+  return { ...data, signedIn: true };
+}
+
+export async function updateRepoSettings(
+  repo: Pick<RepoSummary, "owner" | "name">,
+  patch: RepoComputeConfigPatch,
+  devToken: string,
+): Promise<RepoComputeConfig> {
+  const response = await fetch(
+    `${MCP_BASE_URL}/api/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/settings`,
+    {
+      method: "PATCH",
+      credentials: "include",
+      headers: { ...buildHeaders(devToken), "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
+
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response));
+  }
+
+  // SAFETY: PATCH /api/repos/:owner/:name/settings returns { fullName, settings }.
+  const data = (await response.json()) as { readonly settings: RepoComputeConfig };
+
+  return data.settings;
+}
+
+export async function deleteWorkspace(workspaceId: string, devToken: string): Promise<void> {
+  const response = await fetch(`${MCP_BASE_URL}/api/workspaces/${encodeURIComponent(workspaceId)}`, {
+    method: "DELETE",
+    credentials: "include",
+    headers: buildHeaders(devToken),
+  });
+
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response));
+  }
+}
+
+export async function fetchVerifyRuns(workspaceId: string, devToken: string): Promise<ReadonlyArray<VerifyRunRecord>> {
+  const response = await fetch(`${MCP_BASE_URL}/api/workspaces/${encodeURIComponent(workspaceId)}/verify-runs`, {
+    credentials: "include",
+    headers: buildHeaders(devToken),
+  });
+
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response));
+  }
+
+  // SAFETY: /api/workspaces/:id/verify-runs returns { runs: VerifyRunRecord[] }.
+  const data = (await response.json()) as { readonly runs: ReadonlyArray<VerifyRunRecord> };
+
+  return data.runs;
 }
 
 export async function fetchWorkspaces(devToken: string): Promise<ReadonlyArray<WorkspaceRecord>> {
