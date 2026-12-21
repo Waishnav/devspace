@@ -26,6 +26,16 @@ export interface ContainedPath {
  * accept the same spellings.
  */
 export async function resolveContained(root: string, requested: string): Promise<ContainedPath> {
+  const relative = normalizeContainedPath(requested);
+  const realRoot = await realpath(root);
+  const absolute = path.join(realRoot, ...relative.split("/"));
+  await assertRealPathInside(realRoot, absolute, requested);
+
+  return { relative, absolute };
+}
+
+/** The spelling half of containment, which needs no filesystem: returns the normalized relative path. */
+export function normalizeContainedPath(requested: string): string {
   const normalized = Effect.runSyncExit(normalizeWorkspacePath(requested));
 
   if (normalized._tag === "Failure") {
@@ -38,11 +48,7 @@ export async function resolveContained(root: string, requested: string): Promise
     throw new ContainmentError(requested, `Path is outside the worktree: "${requested}"`);
   }
 
-  const realRoot = await realpath(root);
-  const absolute = path.join(realRoot, ...relative.split("/"));
-  await assertRealPathInside(realRoot, absolute, requested);
-
-  return { relative, absolute };
+  return relative;
 }
 
 /** The worktree root itself, for whole-tree list and grep. */

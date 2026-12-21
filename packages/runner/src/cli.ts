@@ -52,7 +52,7 @@ async function main(): Promise<number> {
   const runner = await Runner.create({ ...result.config, logger });
 
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
-    process.once(signal, () => runner.stop("signal"));
+    process.once(signal, () => void runner.stop("signal"));
   }
 
   await runner.run();

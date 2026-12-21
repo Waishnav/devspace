@@ -22,6 +22,8 @@ export interface GitOptions {
   readonly env?: Readonly<Record<string, string>>;
   /** Exit codes treated as success (default `[0]`). */
   readonly okCodes?: ReadonlyArray<number>;
+  /** Written to stdin, which is otherwise closed. */
+  readonly input?: string | Buffer;
 }
 
 // Git runs with prompts disabled and no pager: the runner is headless and a
@@ -36,8 +38,11 @@ export function git(args: ReadonlyArray<string>, options: GitOptions): Promise<G
         GIT_PAGER: "cat",
         ...options.env,
       },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
+
+    // Closed straight away when there is no input, so git never waits on it.
+    child.stdin.end(options.input);
 
     const out: Buffer[] = [];
     let stderr = "";

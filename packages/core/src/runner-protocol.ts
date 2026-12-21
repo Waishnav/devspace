@@ -284,6 +284,8 @@ export const RunnerErrorCode = z.enum([
   "too_large",
   "pool_full",
   "workspace_busy",
+  /** handoff_in refused: the worktree holds changes no complete handoff_out has carried. */
+  "unsynced_changes",
   "git_failed",
   "internal",
 ]);

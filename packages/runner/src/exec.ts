@@ -35,6 +35,9 @@ interface ExecRecord {
   finishedAt: number | null;
   timer: NodeJS.Timeout | null;
   killTimer: NodeJS.Timeout | null;
+  /** Settles once the result is final and the process group has been reaped. */
+  readonly done: Promise<void>;
+  readonly settle: () => void;
 }
 
 export interface ExecManagerOptions {
@@ -117,6 +120,12 @@ export class ExecManager {
 
     this.evictFinished();
 
+    let settle = () => {};
+
+    const done = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+
     const record: ExecRecord = {
       execId: input.execId,
       workspaceId: input.workspaceId,
@@ -131,6 +140,8 @@ export class ExecManager {
       finishedAt: null,
       timer: null,
       killTimer: null,
+      done,
+      settle,
     };
 
     this.records.set(input.execId, record);
@@ -194,11 +205,30 @@ export class ExecManager {
     }
   }
 
-  killAll(): void {
-    for (const record of this.records.values()) {
-      if (record.result === null) {
-        this.kill(record, "cancelled");
-      }
+  /**
+   * Cancels every running command and resolves once all of them have ended,
+   * after the same SIGTERM-then-SIGKILL escalation a timeout uses. Bounded:
+   * a group still alive after twice the grace is sent SIGKILL once more and
+   * the wait ends.
+   */
+  async killAll(): Promise<void> {
+    const running = [...this.records.values()].filter((record) => record.result === null);
+
+    for (const record of running) {
+      this.kill(record, "cancelled");
+    }
+
+    let bound: NodeJS.Timeout | undefined;
+
+    const deadline = new Promise<void>((resolve) => {
+      bound = setTimeout(resolve, this.options.killGraceMs * 2 + 1000);
+    });
+
+    await Promise.race([Promise.all(running.map((record) => record.done)), deadline]);
+    clearTimeout(bound);
+
+    for (const record of running) {
+      this.signalGroup(record, "SIGKILL");
     }
   }
 
@@ -283,6 +313,7 @@ export class ExecManager {
 
     record.result = result;
     this.emitFrame(result);
+    record.settle();
   }
 
   private replay(record: ExecRecord, fromOffset: number): void {

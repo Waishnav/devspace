@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { copyFile, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, rename, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
@@ -11,30 +11,146 @@ import {
 } from "@devspace/core";
 import { git, gitText } from "./git.ts";
 
+// The handoff carries working-tree bytes, so snapshots hash files exactly as
+// they are on disk: no autocrlf, no .gitattributes eol/text/filter rules.
+// `GIT_ATTR_SOURCE` (git 2.42+) points attribute lookup at the empty tree.
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const RAW_BYTES = ["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.attributesFile=/dev/null"];
+
+export interface SnapshotInput {
+  readonly worktree: string;
+  /**
+   * The workspace's private index. It keeps git's stat cache between
+   * snapshots (so unchanged files are not rehashed) without touching the
+   * user's own index, HEAD or branch.
+   */
+  readonly indexFile: string;
+  /** Paths the edge sent at handoff_in: included even when .gitignore matches them. */
+  readonly edgePaths: ReadonlyArray<string>;
+}
+
 /**
- * Hashes the worktree's current non-ignored files (tracked and untracked)
- * into a tree object without touching HEAD, the branch, or the real index:
- * the user's `git status` inside the Codespace stays exactly as they left it.
- * Starting from a copy of the real index keeps git's stat cache, so only
- * changed files are rehashed.
+ * Hashes the worktree's files into a tree object: everything tracked in the
+ * private index, every non-ignored untracked file, and every edge path that
+ * exists. A missing private index starts from HEAD, so committed files that
+ * a later .gitignore matches still count.
  */
-export async function snapshotTree(worktree: string): Promise<string> {
-  const realIndex = path.resolve(worktree, await gitText(["rev-parse", "--git-path", "index"], { cwd: worktree }));
-  const tempIndex = `${realIndex}.devspace-${randomUUID()}`;
+export async function snapshotTree(input: SnapshotInput): Promise<string> {
+  const tempIndex = `${input.indexFile}.${randomUUID()}.tmp`;
+  const env = { GIT_INDEX_FILE: tempIndex, GIT_ATTR_SOURCE: EMPTY_TREE, GIT_LITERAL_PATHSPECS: "1" };
+  const cwd = input.worktree;
 
   try {
-    await copyFile(realIndex, tempIndex).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") {
-        throw error;
-      }
-    });
-    const env = { GIT_INDEX_FILE: tempIndex };
-    await git(["add", "--all"], { cwd: worktree, env });
+    await mkdir(path.dirname(tempIndex), { recursive: true });
 
-    return await gitText(["write-tree"], { cwd: worktree, env });
+    const seeded = await copyFile(input.indexFile, tempIndex).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+
+        return false;
+      },
+    );
+
+    if (!seeded) {
+      await git(["read-tree", "HEAD"], { cwd, env });
+    }
+
+    await git([...RAW_BYTES, "add", "--all"], { cwd, env });
+    const edgeFiles = await existingFiles(cwd, input.edgePaths);
+
+    if (edgeFiles.length > 0) {
+      await git([...RAW_BYTES, "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+        cwd,
+        env,
+        input: `${edgeFiles.join("\0")}\0`,
+      });
+    }
+
+    const tree = await gitText(["write-tree"], { cwd, env });
+    // Keep the refreshed stat cache for next time. Concurrent snapshots each
+    // rename a complete index into place, so the survivor is always valid.
+    await rename(tempIndex, input.indexFile);
+
+    return tree;
   } finally {
     await rm(tempIndex, { force: true });
   }
+}
+
+async function existingFiles(worktree: string, paths: ReadonlyArray<string>): Promise<string[]> {
+  const found: string[] = [];
+
+  for (const file of paths) {
+    const stats = await lstat(path.join(worktree, file)).catch(() => null);
+
+    if (stats && !stats.isDirectory()) {
+      found.push(file);
+    }
+  }
+
+  return found;
+}
+
+export interface HandoffTarget {
+  readonly worktree: string;
+  /** Where the throwaway index goes: never inside the worktree. */
+  readonly scratchDir: string;
+  readonly baseSha: string;
+  readonly files: ReadonlyArray<{ readonly path: string; readonly content: string | null }>;
+}
+
+/**
+ * The tree a handoff_in would leave behind (base commit plus the edge's
+ * files), built in a throwaway index without touching the worktree.
+ */
+export async function handoffTargetTree(target: HandoffTarget): Promise<string> {
+  const cwd = target.worktree;
+  const tempIndex = path.join(target.scratchDir, `target-${randomUUID()}.tmp`);
+  const env = { GIT_INDEX_FILE: tempIndex, GIT_LITERAL_PATHSPECS: "1" };
+
+  try {
+    await git(["read-tree", target.baseSha], { cwd, env });
+    const modes = await baseModes(cwd, target.baseSha, target.files.map((file) => file.path));
+    const lines: string[] = [];
+
+    for (const file of target.files) {
+      if (file.content === null) {
+        lines.push(`0 ${"0".repeat(40)}\t${file.path}`);
+      } else {
+        const sha = await gitText(["hash-object", "-w", "--no-filters", "--stdin"], { cwd, input: file.content });
+        lines.push(`${modes.get(file.path) ?? "100644"} ${sha}\t${file.path}`);
+      }
+    }
+
+    if (lines.length > 0) {
+      await git(["update-index", "-z", "--index-info"], { cwd, env, input: `${lines.join("\0")}\0` });
+    }
+
+    return await gitText(["write-tree"], { cwd, env });
+  } finally {
+    await rm(tempIndex, { force: true });
+  }
+}
+
+async function baseModes(worktree: string, sha: string, paths: ReadonlyArray<string>): Promise<Map<string, string>> {
+  const modes = new Map<string, string>();
+
+  if (paths.length === 0) {
+    return modes;
+  }
+
+  const { stdout } = await git(["ls-tree", "-z", sha, "--", ...paths], { cwd: worktree, env: { GIT_LITERAL_PATHSPECS: "1" } });
+
+  for (const record of stdout.toString("utf8").split("\0")) {
+    const tab = record.indexOf("\t");
+
+    if (tab !== -1) {
+      modes.set(record.slice(tab + 1), record.slice(0, record.indexOf(" ")));
+    }
+  }
+
+  return modes;
 }
 
 type ChangeKind = HandoffOutFile["change"];
@@ -150,8 +266,9 @@ export interface CapturedChanges {
  * handoff ceilings. Every change is either carried in `files` or reported in
  * `skipped`, in path order; nothing is dropped silently.
  */
-export async function captureChanges(worktree: string, baselineTree: string): Promise<CapturedChanges> {
-  const tree = await snapshotTree(worktree);
+export async function captureChanges(snapshot: SnapshotInput, baselineTree: string): Promise<CapturedChanges> {
+  const worktree = snapshot.worktree;
+  const tree = await snapshotTree(snapshot);
   const raw = await diffTrees(worktree, baselineTree, tree);
   const blobShas = raw.filter((entry) => entry.change !== "deleted" && entry.mode.startsWith("100")).map((entry) => entry.sha);
   const sizes = await catFileBatch(worktree, blobShas, false);

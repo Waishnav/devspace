@@ -16,7 +16,8 @@ pnpm --filter @devspace/runner build   # -> dist/devspace-runner.mjs
 ```
 
 The output is one self-contained ES module with no runtime dependencies
-beyond Node 22.19+ and `git`.
+beyond Node 22.19+ and `git` 2.42+ (older git ignores `GIT_ATTR_SOURCE`, so
+`.gitattributes` eol rules could normalize the bytes a handoff reports).
 
 ## Run
 

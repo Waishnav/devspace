@@ -1,11 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { HandoffFile, SkippedFile, HandoffOutFile, WorktreeSummary } from "@devspace/core";
 import { z } from "zod";
-import { captureChanges, snapshotTree } from "./changes.ts";
+import { captureChanges, handoffTargetTree, snapshotTree, type SnapshotInput } from "./changes.ts";
 import { git, gitText } from "./git.ts";
 import { KeyedMutex } from "./mutex.ts";
-import { resolveContained } from "./paths.ts";
+import { normalizeContainedPath, resolveContained } from "./paths.ts";
 import { RunnerError } from "./errors.ts";
 
 export const MAX_WORKTREES = 10;
@@ -17,6 +18,8 @@ const WorktreeState = z.object({
   baselineTree: z.string(),
   /** Tree hash the edge is known to hold: the baseline, or the last complete `handoff_out`. */
   syncedTree: z.string(),
+  /** Paths the edge sent at the last handoff_in; tracked whatever .gitignore says. */
+  edgePaths: z.array(z.string()),
   lastUsedAt: z.number(),
 });
 
@@ -59,6 +62,7 @@ export class WorktreePool {
   private readonly isBusy: (workspaceId: string) => boolean;
   private readonly locks = new KeyedMutex();
   private state: Record<string, WorktreeState>;
+  private saving: Promise<void> = Promise.resolve();
 
   private constructor(repoRoot: string, state: Record<string, WorktreeState>, options: WorktreePoolOptions) {
     this.repoRoot = repoRoot;
@@ -75,19 +79,7 @@ export class WorktreePool {
     await mkdir(path.join(stateDir, "worktrees"), { recursive: true });
     await excludeStateDir(repoRoot);
 
-    let worktrees: Record<string, WorktreeState> = {};
-
-    try {
-      const parsed = PoolStateFile.safeParse(JSON.parse(await readFile(path.join(stateDir, "state.json"), "utf8")));
-
-      if (parsed.success) {
-        worktrees = parsed.data.worktrees;
-      }
-    } catch {
-      // Missing or unreadable state: start empty. Worktree directories without
-      // state are left untouched rather than guessed about.
-    }
-
+    const worktrees = await readState(path.join(stateDir, "state.json"));
     const pool = new WorktreePool(repoRoot, worktrees, options);
 
     for (const id of Object.keys(worktrees)) {
@@ -103,6 +95,14 @@ export class WorktreePool {
 
   worktreePath(workspaceId: string): string {
     return path.join(this.stateDir, "worktrees", workspaceId);
+  }
+
+  private indexPath(workspaceId: string): string {
+    return path.join(this.stateDir, "index", workspaceId);
+  }
+
+  private snapshotInput(workspaceId: string, edgePaths: ReadonlyArray<string>): SnapshotInput {
+    return { worktree: this.worktreePath(workspaceId), indexFile: this.indexPath(workspaceId), edgePaths };
   }
 
   has(workspaceId: string): boolean {
@@ -138,7 +138,7 @@ export class WorktreePool {
       summaries.push({
         workspaceId,
         baseSha: entry.baseSha,
-        handedOut: await this.isSynced(workspaceId).catch(() => false),
+        handedOut: await this.withWorkspace(workspaceId, () => this.isSynced(workspaceId)).catch(() => false),
         lastUsedAt: entry.lastUsedAt,
       });
     }
@@ -152,14 +152,41 @@ export class WorktreePool {
     readonly files: ReadonlyArray<HandoffFile>;
   }): Promise<{ created: boolean; applied: number }> {
     return this.withWorkspace(input.workspaceId, async () => {
-      await this.ensureCommit(input.baseSha);
       const worktree = this.worktreePath(input.workspaceId);
-      const exists = this.has(input.workspaceId) && (await isDirectory(worktree));
+      const entry = this.state[input.workspaceId];
+      const exists = entry !== undefined && (await isDirectory(worktree));
+      // Every path's spelling is validated before anything on disk changes;
+      // symlinks are checked against the reset worktree just before writing.
+      const files = input.files.map((file) => ({ relative: normalizeContainedPath(file.path), content: file.content }));
+      const edgePaths = [...new Set(files.map((file) => file.relative))].sort();
+
+      await this.ensureCommit(input.baseSha);
 
       if (exists) {
-        // The edge owns the files while the Codespace sleeps, so its handoff
-        // replaces whatever the worktree held. Ignored files (node_modules,
-        // build caches) are kept: they are what makes a warm worktree warm.
+        // The worktree is the only copy of work no complete handoff_out has
+        // carried, so it is never overwritten: the caller keeps using it, or
+        // runs handoff_out first. Content that already equals what this
+        // handoff would produce is not at risk.
+        const current = await snapshotTree(this.snapshotInput(input.workspaceId, entry.edgePaths));
+
+        if (current !== entry.syncedTree) {
+          const target = await handoffTargetTree({
+            worktree,
+            scratchDir: path.dirname(this.indexPath(input.workspaceId)),
+            baseSha: input.baseSha,
+            files: files.map((file) => ({ path: file.relative, content: file.content })),
+          });
+
+          if (current !== target) {
+            throw new RunnerError(
+              "unsynced_changes",
+              `Workspace "${input.workspaceId}" holds changes that have not been handed out; run handoff_out or keep using the worktree.`,
+            );
+          }
+        }
+
+        // Ignored files (node_modules, build caches) are kept: they are what
+        // makes a warm worktree warm.
         await git(["checkout", "--detach", "--force", input.baseSha], { cwd: worktree });
         await git(["clean", "-fdq"], { cwd: worktree });
       } else {
@@ -173,8 +200,8 @@ export class WorktreePool {
         });
       }
 
-      for (const file of input.files) {
-        const target = await resolveContained(worktree, file.path);
+      for (const file of files) {
+        const target = await resolveContained(worktree, file.relative);
 
         if (file.content === null) {
           await rm(target.absolute, { force: true, recursive: false });
@@ -184,11 +211,14 @@ export class WorktreePool {
         }
       }
 
-      const baselineTree = await snapshotTree(worktree);
+      // A fresh private index: the baseline is this wake's content, nothing older.
+      await rm(this.indexPath(input.workspaceId), { force: true });
+      const baselineTree = await snapshotTree(this.snapshotInput(input.workspaceId, edgePaths));
       this.state[input.workspaceId] = {
         baseSha: input.baseSha,
         baselineTree,
         syncedTree: baselineTree,
+        edgePaths,
         lastUsedAt: this.now(),
       };
       await this.save();
@@ -206,7 +236,7 @@ export class WorktreePool {
         throw new RunnerError("unknown_workspace", `No worktree for workspace "${workspaceId}".`);
       }
 
-      const captured = await captureChanges(worktree, entry.baselineTree);
+      const captured = await captureChanges({ ...this.snapshotInput(workspaceId, entry.edgePaths), worktree }, entry.baselineTree);
 
       // Only a complete handoff moves the synced marker; a partial one leaves
       // the worktree unprunable so the skipped changes survive.
@@ -234,7 +264,7 @@ export class WorktreePool {
       return false;
     }
 
-    return (await snapshotTree(this.worktreePath(workspaceId))) === entry.syncedTree;
+    return (await snapshotTree(this.snapshotInput(workspaceId, entry.edgePaths))) === entry.syncedTree;
   }
 
   private async makeRoom(incoming: string): Promise<void> {
@@ -252,12 +282,25 @@ export class WorktreePool {
         return;
       }
 
-      if (this.isBusy(id) || this.locks.isLocked(id) || !(await this.isSynced(id).catch(() => false))) {
+      if (this.isBusy(id) || this.locks.isLocked(id)) {
         continue;
       }
 
-      await this.remove(id);
-      excess -= 1;
+      // Checked and removed under the victim's own lock, so no handoff or
+      // write can slip in between "synced" and "gone".
+      const removed = await this.withWorkspace(id, async () => {
+        if (this.isBusy(id) || !(await this.isSynced(id).catch(() => false))) {
+          return false;
+        }
+
+        await this.remove(id);
+
+        return true;
+      });
+
+      if (removed) {
+        excess -= 1;
+      }
     }
 
     if (excess > 0) {
@@ -272,6 +315,7 @@ export class WorktreePool {
     const worktree = this.worktreePath(workspaceId);
     await git(["worktree", "remove", "--force", worktree], { cwd: this.repoRoot, okCodes: [0, 128] });
     await rm(worktree, { recursive: true, force: true });
+    await rm(this.indexPath(workspaceId), { force: true });
     delete this.state[workspaceId];
     await this.save();
   }
@@ -290,13 +334,64 @@ export class WorktreePool {
     }
   }
 
-  private async save(): Promise<void> {
-    const file = path.join(this.stateDir, "state.json");
-    const temp = `${file}.tmp`;
-    const body: PoolStateFile = { version: 1, worktrees: this.state };
-    await writeFile(temp, `${JSON.stringify(body, null, 2)}\n`, "utf8");
-    await rename(temp, file);
+  /**
+   * Writes are queued so they land in order, each through its own temp file
+   * and an atomic rename: a reader sees the old state or the new one, never
+   * a torn file. Each write takes the state as it is when its turn comes.
+   */
+  private save(): Promise<void> {
+    const write = async () => {
+      const file = path.join(this.stateDir, "state.json");
+      const temp = `${file}.${randomUUID()}.tmp`;
+      const body: PoolStateFile = { version: 1, worktrees: this.state };
+
+      try {
+        await writeFile(temp, `${JSON.stringify(body, null, 2)}\n`, "utf8");
+        await rename(temp, file);
+      } finally {
+        await rm(temp, { force: true });
+      }
+    };
+
+    this.saving = this.saving.then(write, write);
+
+    return this.saving;
   }
+}
+
+/**
+ * Missing state means a fresh runner. Anything else that does not parse is
+ * an error: treating it as "no worktrees" would forget unsynced work.
+ */
+async function readState(file: string): Promise<Record<string, WorktreeState>> {
+  let raw: string;
+
+  try {
+    raw = await readFile(file, "utf8");
+  } catch (error) {
+    // SAFETY: readFile rejects with a Node ErrnoException.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {};
+    }
+
+    throw error;
+  }
+
+  let json: unknown;
+
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    json = undefined;
+  }
+
+  const parsed = PoolStateFile.safeParse(json);
+
+  if (!parsed.success) {
+    throw new Error(`Runner state at ${file} is unreadable; refusing to start so unsynced worktrees are not forgotten. Move it aside to start fresh.`);
+  }
+
+  return parsed.data.worktrees;
 }
 
 async function isDirectory(target: string): Promise<boolean> {

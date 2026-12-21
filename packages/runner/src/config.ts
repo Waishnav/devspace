@@ -35,11 +35,10 @@ export function readConfig(env: NodeJS.ProcessEnv, cwd: string): ConfigResult {
   const url = env.DEVSPACE_RUNNER_URL?.trim() || DEFAULT_SERVER_URL;
   const idleMinutes = Number(env.DEVSPACE_RUNNER_IDLE_MINUTES ?? "30");
 
-  if (!/^wss?:\/\//.test(url)) {
-    errors.push("DEVSPACE_RUNNER_URL must be a ws:// or wss:// URL");
-  } else if (url.startsWith("ws://") && !/^ws:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(url)) {
-    // The token rides on the upgrade request; never send it in cleartext off the machine.
-    errors.push("DEVSPACE_RUNNER_URL must use wss:// unless it points at localhost");
+  const urlError = checkServerUrl(url);
+
+  if (urlError !== null) {
+    errors.push(urlError);
   }
 
   if (repository.length > 0 && !/^[^/\s]+\/[^/\s]+$/.test(repository)) {
@@ -65,4 +64,30 @@ export function readConfig(env: NodeJS.ProcessEnv, cwd: string): ConfigResult {
       idleMs: idleMinutes * 60 * 1000,
     },
   };
+}
+
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+// Decided on the parsed URL, never the string: `ws://localhost:x@evil/` dials evil.
+function checkServerUrl(url: string): string | null {
+  if (!URL.canParse(url)) {
+    return "DEVSPACE_RUNNER_URL is not a valid URL";
+  }
+
+  const parsed = new URL(url);
+
+  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    return "DEVSPACE_RUNNER_URL must be a ws:// or wss:// URL";
+  }
+
+  if (parsed.username !== "" || parsed.password !== "") {
+    return "DEVSPACE_RUNNER_URL must not contain credentials";
+  }
+
+  // The token rides on the upgrade request; never send it in cleartext off the machine.
+  if (parsed.protocol === "ws:" && !LOCAL_HOSTS.has(parsed.hostname)) {
+    return "DEVSPACE_RUNNER_URL must use wss:// unless it points at localhost";
+  }
+
+  return null;
 }

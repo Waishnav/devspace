@@ -32,7 +32,12 @@ describe("worktree pool law", () => {
           const workspaceId = `${prefix}${id}`;
           const entry = model.get(workspaceId);
 
-          if (kind === "in") {
+          if (kind === "in" && entry && entry.dirty !== null) {
+            // The worktree holds the only copy of that write: refused, untouched.
+            const result = await pool.handoffIn({ workspaceId, baseSha: repo.sha, files: [] }).catch((error: Error) => error);
+
+            expect(result instanceof RunnerError && result.code).toBe("unsynced_changes");
+          } else if (kind === "in") {
             const evictable = [...model.entries()].filter(([key, value]) => key !== workspaceId && value.dirty === null);
             const full = !entry && model.size >= MAX;
             const result = await pool.handoffIn({ workspaceId, baseSha: repo.sha, files: [] }).catch((error: Error) => error);

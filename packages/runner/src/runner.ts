@@ -95,21 +95,22 @@ export class Runner {
     return reason;
   }
 
-  stop(reason: RunnerExitReason): void {
+  /** Stops reconnecting, ends every command (bounded), then lets `run` return. */
+  async stop(reason: RunnerExitReason): Promise<void> {
     if (this.stopped) {
       return;
     }
 
     this.stopped = reason;
     this.options.logger.info("runner.stop", { reason });
-    this.execs.killAll();
-    this.socket?.close(1000, reason);
 
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
     }
 
     this.wakeReconnect?.();
+    await this.execs.killAll();
+    this.socket?.close(1000, reason);
     this.resolveExit?.(reason);
   }
 
@@ -239,7 +240,7 @@ export class Runner {
     }
 
     if (Date.now() - this.lastRequestAt > this.idleMs) {
-      this.stop("idle");
+      void this.stop("idle");
     }
   }
 
@@ -281,7 +282,7 @@ export class Runner {
       case "pong":
         return;
       case "shutdown":
-        this.stop("shutdown");
+        await this.stop("shutdown");
 
         return;
       case "cancel":
