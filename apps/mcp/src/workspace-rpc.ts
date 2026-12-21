@@ -151,6 +151,11 @@ export type MetadataRpcResult =
     }
   | RpcErrorResult;
 
+export interface DestroyWorkspaceOptions {
+  /** Required while a Codespace holds the workspace: its changes there are discarded. */
+  readonly discardCodespaceChanges?: boolean;
+}
+
 export type DestroyWorkspaceRpcResult =
   | { readonly ok: true; readonly deleted: false }
   | {

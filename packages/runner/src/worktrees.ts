@@ -288,6 +288,19 @@ export class WorktreePool {
     });
   }
 
+  /** The workspace was deleted: its worktree goes, synced or not. Commands must be stopped first. */
+  async discard(workspaceId: string): Promise<boolean> {
+    return this.withWorkspace(workspaceId, async () => {
+      if (!this.state[workspaceId]) {
+        return false;
+      }
+
+      await this.remove(workspaceId);
+
+      return true;
+    });
+  }
+
   /** True when the worktree holds nothing the edge does not already have. */
   async isSynced(workspaceId: string): Promise<boolean> {
     const entry = this.state[workspaceId];

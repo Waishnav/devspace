@@ -1,6 +1,9 @@
 import type { GitHubApiError } from "@devspace/core";
 import { createCodespacesClient, type CodespacesClient } from "@devspace/github";
 import { Effect } from "effect";
+import { z } from "zod";
+
+const GitHubUser = z.object({ id: z.number().int() });
 
 /**
  * The GitHub calls Codespace mode makes, behind one seam so `workerd` tests can
@@ -33,10 +36,9 @@ export const githubCodespacesPort: CodespacesPort = {
       return null;
     }
 
-    const body: unknown = await response.json();
-    const id = typeof body === "object" && body !== null && "id" in body ? body.id : null;
+    const user = GitHubUser.safeParse(await response.json());
 
-    return typeof id === "number" ? id : null;
+    return user.success ? user.data.id : null;
   },
 };
 

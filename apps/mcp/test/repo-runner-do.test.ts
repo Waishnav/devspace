@@ -85,7 +85,7 @@ describe("RepoRunnerDO single flight", () => {
     expect(again.ok && again.status).toBe("running");
 
     github.setState(codespaceName, "Shutdown");
-    await stub.stopNow({ githubToken: user.appToken });
+    await stub.stopNow({ userId: user.userId, repo: REPO, githubToken: user.appToken });
     github.setState(codespaceName, "Shutdown");
     const restarted = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
 
@@ -231,6 +231,7 @@ describe("RepoRunnerDO hibernation", () => {
 
       return pair ? { request: pair.request, response: pair.response } : null;
     });
+
     expect(autoResponse).toEqual({ request: '{"type":"ping"}', response: '{"type":"pong"}' });
 
     const second = new FakeRunner(runner.codespaceName, runner.repository, `ghs_cs_user_ping`);
@@ -398,11 +399,11 @@ describe("RepoRunnerDO destroy", () => {
     runner.write("ws_destroy", "big.bin", "x");
     runner.skipPaths.add("big.bin");
 
-    const refused = await stub.destroyCodespace({ githubToken: user.appToken });
+    const refused = await stub.destroyCodespace({ userId: user.userId, repo: REPO, githubToken: user.appToken });
     expect(!refused.ok && refused.status).toBe(409);
     expect(github.codespaces.has(codespaceName)).toBe(true);
 
-    const forced = await stub.destroyCodespace({ githubToken: user.appToken, force: true });
+    const forced = await stub.destroyCodespace({ userId: user.userId, repo: REPO, githubToken: user.appToken, force: true });
     expect(forced.ok && forced.discarded).toEqual(["ws_destroy"]);
     expect(github.codespaces.has(codespaceName)).toBe(false);
     const ownership = await workspaceStub(ORG, "ws_destroy").getOwnership(ORG);

@@ -64,6 +64,8 @@ export interface RunnerStatus {
   readonly idleStopAt: number | null;
   readonly secondsUsedToday: number;
   readonly execsThisHour: number;
+  /** Command output held in memory right now (bounded; older output is replayed by the runner). */
+  readonly bufferedOutputBytes: number;
 }
 
 /**
@@ -155,7 +157,7 @@ export type HandoffOutRpcResult =
 
 export type SyncBackOutcome = "edge" | "needs_wake" | "gone";
 
-export interface StopRpcInput {
+export interface StopRpcInput extends RunnerIdentity {
   readonly githubToken: string;
 }
 
@@ -167,11 +169,24 @@ export type StopRpcResult =
     }
   | RpcErrorResult;
 
-export interface DestroyCodespaceRpcInput {
+export interface DestroyCodespaceRpcInput extends RunnerIdentity {
   readonly githubToken: string;
   /** Required to discard changes that exist only in the Codespace (workspaces left `needs_wake`). */
   readonly force?: boolean;
+  /**
+   * Every workspace the caller knows for this user and repository (from D1). Checked against
+   * WorkspaceDO's marker, so a destroy never depends only on this object's own records.
+   */
+  readonly workspaces?: ReadonlyArray<WorkspaceRef>;
 }
+
+export type DropWorkspaceRpcResult =
+  | {
+      readonly ok: true;
+      /** True or false once the runner answered; null when it is away and will discard on reconnect. */
+      readonly worktreeRemoved: boolean | null;
+    }
+  | RpcErrorResult;
 
 export type DestroyCodespaceRpcResult =
   | {

@@ -46,6 +46,7 @@ import { runRg } from "./rg-shim.ts";
 import { logCostEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import type {
   ApplyHandoffOutRpcInput,
+  DestroyWorkspaceOptions,
   ApplyHandoffOutRpcResult,
   ClaimForCodespaceRpcInput,
   DestroyWorkspaceRpcResult,
@@ -1615,7 +1616,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     };
   }
 
-  public async destroy(organizationId: string): Promise<DestroyWorkspaceRpcResult> {
+  public async destroy(organizationId: string, options: DestroyWorkspaceOptions = {}): Promise<DestroyWorkspaceRpcResult> {
     const meta = this.loadExistingMetadata();
 
     if (!meta) {
@@ -1627,6 +1628,16 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         ok: false,
         status: 403,
         error: "Forbidden: workspace belongs to a different organization.",
+      };
+    }
+
+    // Deleting a workspace its Codespace holds discards the Codespace's changes: only on purpose,
+    // after the runner side has dropped it (RepoRunnerDO.dropWorkspace).
+    if (this.loadOwnership().owner !== "edge" && options.discardCodespaceChanges !== true) {
+      return {
+        ok: false,
+        status: 409,
+        error: "The workspace's Codespace holds changes the edge does not have. Deleting it discards them; confirm that explicitly.",
       };
     }
 
@@ -1773,6 +1784,17 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
   public async getOwnership(organizationId: string): Promise<OwnershipRpcResult> {
     const auth = this.requireAuthorizedMetadata(organizationId);
+
+    if ("ok" in auth) {
+      return auth;
+    }
+
+    return { ok: true, ownership: this.loadOwnership() };
+  }
+
+  /** The marker, for the runner side: only the (user, repository) the workspace belongs to may read it. */
+  public async getHandoffOwnership(party: HandoffParty): Promise<OwnershipRpcResult> {
+    const auth = this.requireHandoffParty(party);
 
     if ("ok" in auth) {
       return auth;

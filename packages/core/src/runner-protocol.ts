@@ -26,6 +26,22 @@ export const MAX_EXEC_BUFFERED_BYTES = 2 * 1024 * 1024;
 export const MAX_GREP_MATCHES = MAX_RG_MATCHES;
 export const MAX_LIST_ENTRIES = 5000;
 
+// Every string and array a frame carries is bounded here, so a parser never accepts
+// unbounded input before any application check runs.
+
+/** Largest `exec_output` chunk; the runner splits output to fit. */
+export const MAX_EXEC_OUTPUT_CHUNK_BYTES = 64 * 1024;
+
+/** Skipped entries one `handoff_out` lists; any entry at all makes the handoff partial. */
+export const MAX_SKIPPED_REPORTED = 1000;
+export const MAX_REPORTED_WORKTREES = 100;
+export const MAX_REPORTED_EXECS = 1000;
+export const MAX_ERROR_MESSAGE_CHARS = 4096;
+export const MAX_GREP_TEXT_CHARS = 2048;
+
+/** No frame is read past this many characters; it is the platform's WebSocket message ceiling. */
+export const MAX_RUNNER_FRAME_CHARS = 32 * 1024 * 1024;
+
 export function utf8ByteLength(value: string): number {
   let bytes = 0;
 
@@ -59,6 +75,10 @@ const WorkspaceId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/, "inval
 const ExecId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/, "invalid exec id");
 const RequestId = z.string().min(1).max(128);
 const RelativePath = z.string().min(1).max(4096);
+
+/** A path as the runner reports it back. */
+const ReportedPath = z.string().max(4096);
+const ErrorMessage = z.string().max(MAX_ERROR_MESSAGE_CHARS);
 const Sha = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/, "expected a full commit sha");
 const Repository = z.string().regex(/^[^/\s]+\/[^/\s]+$/, "expected owner/name");
 
@@ -171,6 +191,16 @@ export const HandoffAckFrame = z.object({
   tree: z.string().min(1).max(128),
 });
 
+/**
+ * The workspace was deleted: remove its worktree whether or not it is synced, after
+ * stopping its commands. The only way an unsynced worktree is ever removed.
+ */
+export const DiscardWorktreeFrame = z.object({
+  type: z.literal("discard_worktree"),
+  id: RequestId,
+  workspaceId: WorkspaceId,
+});
+
 export const ShutdownFrame = z.object({
   type: z.literal("shutdown"),
   reason: z.string().max(500).optional(),
@@ -203,8 +233,8 @@ export const HelloFrame = z.object({
   runnerVersion: z.string().max(64),
   codespaceName: z.string().min(1).max(256),
   repository: Repository,
-  worktrees: z.array(WorktreeSummary),
-  runningExecIds: z.array(ExecId),
+  worktrees: z.array(WorktreeSummary).max(MAX_REPORTED_WORKTREES),
+  runningExecIds: z.array(ExecId).max(MAX_REPORTED_EXECS),
 });
 
 export const ExecOutputFrame = z.object({
@@ -213,7 +243,10 @@ export const ExecOutputFrame = z.object({
   stream: z.enum(["stdout", "stderr"]),
   /** Byte offset of `data` in the exec's combined output, for resuming. */
   offset: z.number().int().min(0),
-  data: z.string(),
+  data: z
+    .string()
+    .max(MAX_EXEC_OUTPUT_CHUNK_BYTES)
+    .refine((value) => utf8ByteLength(value) <= MAX_EXEC_OUTPUT_CHUNK_BYTES, "chunk exceeds MAX_EXEC_OUTPUT_CHUNK_BYTES"),
 });
 
 export const ExecEndReason = z.enum(["exited", "timeout", "cancelled", "spawn_failed"]);
@@ -225,32 +258,32 @@ export const ExecResultFrame = z.object({
   execId: ExecId,
   reason: ExecEndReason,
   exitCode: z.number().int().nullable(),
-  signal: z.string().nullable(),
+  signal: z.string().max(64).nullable(),
   durationMs: z.number().int().min(0),
   /** Total bytes of combined output the command produced. */
   outputBytes: z.number().int().min(0),
   /** Bytes dropped from the front of the buffer and no longer resumable. */
   droppedBytes: z.number().int().min(0),
-  error: z.string().optional(),
+  error: ErrorMessage.optional(),
 });
 
 export const ListEntry = z.object({
-  path: z.string(),
+  path: ReportedPath,
   type: z.enum(["file", "dir", "symlink"]),
   size: z.number().int().min(0),
 });
 
 export const GrepMatch = z.object({
-  path: z.string(),
+  path: ReportedPath,
   line: z.number().int().min(1),
-  text: z.string(),
+  text: z.string().max(MAX_GREP_TEXT_CHARS),
 });
 
 export const HandoffOutFile = z.object({
-  path: z.string(),
+  path: ReportedPath,
   change: z.enum(["added", "modified", "deleted"]),
   /** Null for deletions. */
-  content: z.string().nullable(),
+  content: FileContent.nullable(),
 });
 
 export type HandoffOutFile = z.infer<typeof HandoffOutFile>;
@@ -260,7 +293,7 @@ export const SkipReason = z.enum(["file_too_large", "handoff_too_large", "too_ma
 export type SkipReason = z.infer<typeof SkipReason>;
 
 export const SkippedFile = z.object({
-  path: z.string(),
+  path: ReportedPath,
   change: z.enum(["added", "modified", "deleted"]),
   reason: SkipReason,
   bytes: z.number().int().min(0).optional(),
@@ -275,19 +308,25 @@ export const RunnerResultBody = z.discriminatedUnion("kind", [
     created: z.boolean(),
     applied: z.number().int().min(0),
   }),
-  z.object({ kind: z.literal("read"), path: z.string(), content: z.string(), bytes: z.number().int() }),
-  z.object({ kind: z.literal("write"), path: z.string(), bytes: z.number().int() }),
-  z.object({ kind: z.literal("edit"), path: z.string(), appliedCount: z.number().int() }),
-  z.object({ kind: z.literal("list"), entries: z.array(ListEntry), truncated: z.boolean() }),
-  z.object({ kind: z.literal("grep"), matches: z.array(GrepMatch), truncated: z.boolean() }),
+  z.object({ kind: z.literal("read"), path: ReportedPath, content: FileContent, bytes: z.number().int() }),
+  z.object({ kind: z.literal("write"), path: ReportedPath, bytes: z.number().int() }),
+  z.object({ kind: z.literal("edit"), path: ReportedPath, appliedCount: z.number().int() }),
+  z.object({ kind: z.literal("list"), entries: z.array(ListEntry).max(MAX_LIST_ENTRIES), truncated: z.boolean() }),
+  z.object({ kind: z.literal("grep"), matches: z.array(GrepMatch).max(MAX_GREP_MATCHES), truncated: z.boolean() }),
   z.object({ kind: z.literal("exec_started"), execId: ExecId, resumed: z.boolean() }),
   z.object({
     kind: z.literal("handoff_out"),
     workspaceId: WorkspaceId,
     baseSha: Sha,
-    files: z.array(HandoffOutFile),
-    /** Changes that exist but were not carried; the edge must treat the workspace as not synced. */
-    skipped: z.array(SkippedFile),
+    files: z
+      .array(HandoffOutFile)
+      .max(MAX_HANDOFF_FILES)
+      .refine(
+        (files) => files.reduce((sum, file) => sum + (file.content === null ? 0 : utf8ByteLength(file.content)), 0) <= MAX_HANDOFF_BYTES,
+        "handoff exceeds MAX_HANDOFF_BYTES",
+      ),
+    /** Changes that exist but were not carried; the edge must treat the workspace as not synced. Capped at MAX_SKIPPED_REPORTED. */
+    skipped: z.array(SkippedFile).max(MAX_SKIPPED_REPORTED),
     totalBytes: z.number().int().min(0),
     /** Identifies exactly the content reported; echoed by `handoff_ack`. */
     tree: z.string().min(1).max(128),
@@ -298,6 +337,7 @@ export const RunnerResultBody = z.discriminatedUnion("kind", [
     /** False when `tree` is not the last complete report (stale, partial, or superseded). */
     released: z.boolean(),
   }),
+  z.object({ kind: z.literal("discard_worktree"), workspaceId: WorkspaceId, removed: z.boolean() }),
 ]);
 
 export type RunnerResultBody = z.infer<typeof RunnerResultBody>;
@@ -319,7 +359,7 @@ export const RunnerErrorCode = z.enum([
 
 export type RunnerErrorCode = z.infer<typeof RunnerErrorCode>;
 
-export const RunnerErrorBody = z.object({ code: RunnerErrorCode, message: z.string() });
+export const RunnerErrorBody = z.object({ code: RunnerErrorCode, message: ErrorMessage });
 
 export type RunnerErrorBody = z.infer<typeof RunnerErrorBody>;
 
@@ -344,6 +384,7 @@ export const ServerToRunnerFrame = z.discriminatedUnion("type", [
   CancelFrame,
   HandoffOutFrame,
   HandoffAckFrame,
+  DiscardWorktreeFrame,
   ShutdownFrame,
   PingFrame,
   PongFrame,
@@ -405,6 +446,11 @@ export function parseServerFrame(raw: string): RunnerFrameParseResult<ServerToRu
 
 /** Parses one text message sent by the runner. Binary messages are not frames. */
 export function parseRunnerFrame(raw: string): RunnerFrameParseResult<RunnerToServerFrame> {
+  // Refused unparsed: no JSON.parse runs on input past the ceiling.
+  if (raw.length > MAX_RUNNER_FRAME_CHARS) {
+    return { ok: false, error: `frame exceeds MAX_RUNNER_FRAME_CHARS (${MAX_RUNNER_FRAME_CHARS})` };
+  }
+
   return parseWith(RunnerToServerFrame, raw);
 }
 

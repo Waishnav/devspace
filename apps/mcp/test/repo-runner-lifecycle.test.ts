@@ -1,0 +1,330 @@
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { encodeRunnerFrame } from "@devspace/core";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { RepoRunnerDO } from "../src/repo-runner-do.ts";
+import {
+  FakeGitHub,
+  FakeRunner,
+  runnerStub,
+  seedUser,
+  seedWorkspace,
+  settle,
+  waitConnected,
+  workspaceStub,
+  type TestUser,
+} from "./runner-fixtures.ts";
+
+const ORG = "org_life";
+const REPO = "Waishnav/devspace-test-env";
+
+let github: FakeGitHub;
+
+beforeEach(() => {
+  github = new FakeGitHub();
+  github.install();
+});
+
+async function startedRunner(userId: string, githubId: number) {
+  const user = await seedUser(github, userId, githubId);
+  const stub = runnerStub(user.userId, REPO);
+  const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+
+  if (!started.ok) {
+    throw new Error(started.error);
+  }
+
+  github.setState(started.codespaceName, "Available");
+  const runner = new FakeRunner(started.codespaceName, REPO, user.codespaceToken);
+  expect(await runner.connect()).toBe(101);
+  await waitConnected(stub);
+
+  return { user, stub, runner, codespaceName: started.codespaceName };
+}
+
+async function handIn(user: TestUser, workspaceId: string) {
+  await seedWorkspace(ORG, workspaceId, user.userId, REPO);
+  const result = await runnerStub(user.userId, REPO).handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId });
+
+  if (!result.ok) {
+    throw new Error(result.error);
+  }
+}
+
+async function activity(stub: ReturnType<typeof runnerStub>) {
+  const status = await stub.getRunnerStatus();
+
+  return { lastActivityAt: status.lastActivityAt, idleStopAt: status.idleStopAt };
+}
+
+describe("identity before anything destructive, and one lifecycle at a time", () => {
+  it("refuses rebuild, destroy and stop from another identity without touching the Codespace", async () => {
+    const { user, stub, codespaceName } = await startedRunner("user_id_check", 501);
+    const attacker = { userId: "attacker_user", repo: REPO, githubToken: user.appToken };
+
+    const rebuilt = await stub.rebuild({ ...attacker, operationId: "op", ref: "main", force: true });
+    const destroyed = await stub.destroyCodespace({ ...attacker, force: true });
+    const stopped = await stub.stopNow(attacker);
+
+    for (const result of [rebuilt, destroyed, stopped]) {
+      expect(!result.ok && result.status).toBe(403);
+    }
+
+    expect(github.live(REPO).map((codespace) => codespace.name)).toEqual([codespaceName]);
+    expect(github.codespaces.get(codespaceName)?.codespace.state).toBe("Available");
+  });
+
+  it("never leaves two Codespaces when rebuild races ensureStarted", async () => {
+    const user = await seedUser(github, "user_rebuild_race", 502);
+    const stub = runnerStub(user.userId, REPO);
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" };
+    await stub.ensureStarted(input);
+
+    await Promise.all([
+      stub.rebuild({ ...input, force: true }),
+      stub.ensureStarted(input),
+      stub.ensureStarted(input),
+      stub.rebuild({ ...input, force: true }),
+      stub.ensureStarted(input),
+    ]);
+
+    expect(github.live(REPO)).toHaveLength(1);
+    expect((await stub.getRunnerStatus()).codespaceName).toBe(github.live(REPO)[0]?.name);
+  });
+});
+
+describe("only work DevSpace asked for counts as activity", () => {
+  it("ignores stray, replayed and reconnect frames for the idle deadline", async () => {
+    const { user, stub, runner } = await startedRunner("user_stray", 503);
+    await handIn(user, "ws_stray");
+    const ran = await stub.exec({ organizationId: ORG, workspaceId: "ws_stray", command: "echo hi", waitMs: 2000 });
+    expect(ran.ok && ran.status).toBe("finished");
+    const finishedId = ran.ok ? ran.execId : "";
+    const before = await activity(stub);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const result = (execId: string) =>
+      encodeRunnerFrame({ type: "exec_result", execId, reason: "exited", exitCode: 0, signal: null, durationMs: 1, outputBytes: 0, droppedBytes: 0 });
+
+    runner.sendRaw(result("ex_never_existed"));
+    runner.sendRaw(result(finishedId));
+    runner.sendRaw(encodeRunnerFrame({ type: "exec_output", execId: "ex_never_existed", stream: "stdout", offset: 0, data: "noise" }));
+    runner.sendRaw(encodeRunnerFrame({ type: "result", id: "no-such-request", ok: true, body: { kind: "write", path: "x", bytes: 1 } }));
+    runner.sendHello();
+    await settle();
+
+    expect(await activity(stub)).toEqual(before);
+  });
+});
+
+describe("deleting a workspace the Codespace owns", () => {
+  it("is refused on the edge unless the Codespace's changes are explicitly discarded", async () => {
+    const { user } = await startedRunner("user_del", 504);
+    await handIn(user, "ws_del");
+    const edge = workspaceStub(ORG, "ws_del");
+
+    const refused = await edge.destroy(ORG);
+    expect(!refused.ok && refused.status).toBe(409);
+
+    const discarded = await edge.destroy(ORG, { discardCodespaceChanges: true });
+    expect(discarded.ok && discarded.deleted).toBe(true);
+  });
+
+  it("drops one workspace from the runner: nothing is accepted for it afterwards and its worktree is gone", async () => {
+    const { user, stub, runner } = await startedRunner("user_drop", 505);
+    await handIn(user, "ws_drop_live");
+    await handIn(user, "ws_drop_later");
+    runner.write("ws_drop_live", "src/a.ts", "unsynced work being discarded\n");
+
+    const dropped = await stub.dropWorkspace({ organizationId: ORG, workspaceId: "ws_drop_live" });
+    expect(dropped.ok).toBe(true);
+    expect(runner.worktrees.has("ws_drop_live")).toBe(false);
+
+    const read = await stub.fileOp({ organizationId: ORG, workspaceId: "ws_drop_live", operation: { op: "write", path: "src/a.ts", content: "x" } });
+    const exec = await stub.exec({ organizationId: ORG, workspaceId: "ws_drop_live", command: "echo hi" });
+    const out = await stub.handoffOut({ organizationId: ORG, workspaceId: "ws_drop_live" });
+
+    for (const refused of [read, exec, out]) {
+      expect(refused.ok).toBe(false);
+    }
+
+    // Dropped while the runner is away: the worktree goes as soon as it reconnects.
+    runner.disconnect();
+    await waitConnected(stub, false);
+    expect((await stub.dropWorkspace({ organizationId: ORG, workspaceId: "ws_drop_later" })).ok).toBe(true);
+    expect(runner.worktrees.has("ws_drop_later")).toBe(true);
+    expect(await runner.connect()).toBe(101);
+    await waitConnected(stub);
+    await settle();
+    expect(runner.worktrees.has("ws_drop_later")).toBe(false);
+    expect((await stub.getRunnerStatus()).ownedWorkspaces).toEqual([]);
+  });
+});
+
+type RowState = "none" | "claiming" | "owned" | "releasing";
+
+type MarkerState = "edge" | "codespace" | "needs_wake" | "deleted";
+
+const ROWS: RowState[] = ["none", "claiming", "owned", "releasing"];
+const MARKERS: MarkerState[] = ["edge", "codespace", "needs_wake", "deleted"];
+
+describe("WorkspaceDO's marker is the truth; the runner's rows are a cache", () => {
+  it("from any row x marker combination, forced destroy leaves every listed workspace writable on the edge and no row", async () => {
+    let index = 0;
+
+    for (const connected of [true, false]) {
+      for (const row of ROWS) {
+        for (const marker of MARKERS) {
+          index += 1;
+          const { user, stub, runner } = await startedRunner(`user_rec_${index}`, 600 + index);
+          const workspaceId = `ws_rec_${index}`;
+          await seedWorkspace(ORG, workspaceId, user.userId, REPO);
+          const edge = workspaceStub(ORG, workspaceId);
+          const party = { organizationId: ORG, userId: user.userId, repo: REPO };
+
+          // Reach the marker through the real transitions; then put any row beside it (a crash at any step).
+          if (marker !== "edge" && marker !== "deleted") {
+            const handed = await stub.handoffIn({ operationId: "op", ...party, workspaceId });
+            expect(handed.ok).toBe(true);
+            runner.write(workspaceId, "src/a.ts", "only in the codespace\n");
+
+            if (marker === "needs_wake") {
+              await edge.markNeedsWake({ ...party, reason: "test" });
+            }
+          }
+
+          if (marker === "deleted") {
+            await edge.destroy(ORG, { discardCodespaceChanges: true });
+          }
+
+          await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => {
+            state.storage.sql.exec("DELETE FROM runner_workspaces WHERE workspace_id = ?", workspaceId);
+
+            if (row !== "none") {
+              state.storage.sql.exec(
+                "INSERT INTO runner_workspaces (workspace_id, organization_id, status, updated_at) VALUES (?, ?, ?, ?)",
+                workspaceId,
+                ORG,
+                row,
+                Date.now(),
+              );
+            }
+          });
+
+          if (!connected) {
+            runner.disconnect();
+            await waitConnected(stub, false);
+          }
+
+          await evictDurableObject(stub).catch(() => undefined);
+          const label = `connected=${connected} row=${row} marker=${marker}`;
+
+          // A non-forced destroy refuses only when the workspace truly has Codespace-only changes.
+          const gentle = await stub.destroyCodespace({ userId: user.userId, repo: REPO, githubToken: user.appToken, workspaces: [{ organizationId: ORG, workspaceId }] });
+          // Connected, the worktree syncs back first; only a Codespace that cannot be reached holds changes alone.
+          const codespaceOnly = !connected && (marker === "codespace" || marker === "needs_wake");
+
+          expect(gentle.ok, `${label}: ${gentle.ok ? "" : gentle.error}`).toBe(!codespaceOnly);
+
+          if (!gentle.ok) {
+            const forced = await stub.destroyCodespace({ userId: user.userId, repo: REPO, githubToken: user.appToken, force: true, workspaces: [{ organizationId: ORG, workspaceId }] });
+            expect(forced.ok, label).toBe(true);
+          }
+
+          expect((await stub.getRunnerStatus()).ownedWorkspaces, label).toEqual([]);
+
+          if (marker !== "deleted") {
+            const write = await edge.writeFile({ organizationId: ORG, path: "src/a.ts", content: "edge again\n" });
+            expect(write.ok, `${label}: ${write.ok ? "" : write.error}`).toBe(true);
+          }
+        }
+      }
+    }
+  }, 300_000);
+
+  it("repairs a stale releasing row instead of counting it against the pool", async () => {
+    const { user, stub } = await startedRunner("user_slots", 520);
+    await seedWorkspace(ORG, "ws_slot", user.userId, REPO);
+
+    // Ten rows left behind by sync-backs that completed on the edge before a crash.
+    await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => {
+      for (let slot = 0; slot < 10; slot += 1) {
+        state.storage.sql.exec(
+          "INSERT INTO runner_workspaces (workspace_id, organization_id, status, updated_at) VALUES (?, ?, 'releasing', ?)",
+          `ws_gone_${slot}`,
+          ORG,
+          Date.now(),
+        );
+      }
+    });
+
+    const handed = await stub.handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId: "ws_slot" });
+    expect(handed.ok, handed.ok ? "" : handed.error).toBe(true);
+  });
+});
+
+describe("the idle alarm and a runner that vanished", () => {
+  it("stops the Codespace when the runner disappeared mid-command", async () => {
+    const { user, stub, runner, codespaceName } = await startedRunner("user_vanish", 530);
+    await handIn(user, "ws_vanish");
+    const started = await stub.exec({ organizationId: ORG, workspaceId: "ws_vanish", command: "hold" });
+    expect(started.ok).toBe(true);
+    runner.disconnect();
+    await waitConnected(stub, false);
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(github.codespaces.get(codespaceName)?.codespace.state).toBe("Shutdown");
+  });
+});
+
+describe("a newcomer replaces the runner only after proving itself", () => {
+  it("keeps the healthy runner when a second connection sends a bad hello", async () => {
+    const { user, stub, runner } = await startedRunner("user_newcomer", 540);
+    await handIn(user, "ws_newcomer");
+    const liar = new FakeRunner(runner.codespaceName, "Waishnav/other-repo", user.codespaceToken);
+
+    expect(await liar.connect()).toBe(101);
+    await settle();
+
+    expect((await stub.getRunnerStatus()).connected).toBe(true);
+    const read = await stub.fileOp({ organizationId: ORG, workspaceId: "ws_newcomer", operation: { op: "read", path: "README.md" } });
+    expect(read.ok).toBe(true);
+  });
+
+  it("ignores everything an unproven connection says before its hello", async () => {
+    const { user, stub, runner } = await startedRunner("user_unproven", 541);
+    await handIn(user, "ws_unproven");
+    const started = await stub.exec({ organizationId: ORG, workspaceId: "ws_unproven", command: "hold" });
+    const execId = started.ok ? started.execId : "";
+    const unproven = new FakeRunner(runner.codespaceName, REPO, user.codespaceToken);
+
+    expect(await unproven.connect({ hello: false })).toBe(101);
+    unproven.sendRaw(encodeRunnerFrame({ type: "exec_result", execId, reason: "exited", exitCode: 0, signal: null, durationMs: 1, outputBytes: 0, droppedBytes: 0 }));
+    await settle();
+
+    const polled = await stub.pollExec({ organizationId: ORG, execId });
+    expect(polled.ok && polled.status).toBe("running");
+  });
+});
+
+describe("bounded frames", () => {
+  it("keeps at most 1 MiB of output in memory whatever the chunking, and reports the rest as truncated", async () => {
+    const { user, stub, runner } = await startedRunner("user_chunks", 550);
+    await handIn(user, "ws_chunks");
+    const started = await stub.exec({ organizationId: ORG, workspaceId: "ws_chunks", command: "hold" });
+    const execId = started.ok ? started.execId : "";
+    const chunk = "a".repeat(64 * 1024);
+
+    // 1.5 MiB in protocol-sized chunks; then an oversized frame, which must be refused unparsed.
+    for (let offset = 0; offset < 1.5 * 1024 * 1024; offset += chunk.length) {
+      runner.sendRaw(encodeRunnerFrame({ type: "exec_output", execId, stream: "stdout", offset, data: chunk }));
+    }
+
+    runner.sendRaw(encodeRunnerFrame({ type: "exec_output", execId, stream: "stdout", offset: 1.5 * 1024 * 1024, data: "b".repeat(1.5 * 1024 * 1024) }));
+    await settle(20);
+
+    // One command's buffer holds at most 1 MiB, the oversized frame included.
+    expect((await stub.getRunnerStatus()).bufferedOutputBytes).toBeLessThanOrEqual(1024 * 1024);
+    const polled = await stub.pollExec({ organizationId: ORG, execId, fromOffset: 1024 * 1024 });
+    expect(polled.ok && polled.output).not.toContain("b");
+  });
+});

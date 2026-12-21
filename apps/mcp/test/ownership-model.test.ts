@@ -96,7 +96,7 @@ describe("ownership model", () => {
         // The model: who owns the files, whether the Codespace is up, and the truth per path.
         let owner: WorkspaceOwner = "edge";
         let awake = false;
-        const truth = new Map<string, string | null>(PATHS.map((path) => [path, BASE_FILES[path] ?? null]));
+        const truth = new Map<string, string | null>(PATHS.map((path) => [path, BASE_FILES.get(path) ?? null]));
         // What the edge confirmed at the last clean sync-back, until the next wake.
         let acknowledged: Map<string, string | null> | null = null;
 
@@ -118,6 +118,7 @@ describe("ownership model", () => {
 
               break;
             }
+
             case "wake": {
               if (!awake) {
                 const again = await stub.ensureStarted(startInput);
@@ -134,6 +135,7 @@ describe("ownership model", () => {
               acknowledged = null;
               break;
             }
+
             case "codespaceWrite": {
               const result = await stub.fileOp({ organizationId: ORG, workspaceId, operation: { op: "write", path: op.path, content: op.value } });
               expect(result.ok, `runner write while ${owner}, awake=${awake}`).toBe(owner === "codespace" && awake);
@@ -144,6 +146,7 @@ describe("ownership model", () => {
 
               break;
             }
+
             case "codespaceWriteHuge": {
               if (owner !== "edge" && awake && runner.worktrees.has(workspaceId)) {
                 runner.write(workspaceId, op.path, HUGE);
@@ -152,6 +155,7 @@ describe("ownership model", () => {
 
               break;
             }
+
             case "prune": {
               for (const removed of runner.prune()) {
                 // Law: the runner only removes a worktree the edge took back, holding exactly what
@@ -166,17 +170,19 @@ describe("ownership model", () => {
 
               break;
             }
+
             case "codespaceDelete":
             case "codespaceRevert": {
               // A command in the worktree (`rm`, `git checkout -- path`): only possible while the Codespace holds it.
               if (owner !== "edge" && awake && runner.worktrees.has(workspaceId)) {
-                const value = op.kind === "codespaceDelete" ? null : (BASE_FILES[op.path] ?? null);
+                const value = op.kind === "codespaceDelete" ? null : (BASE_FILES.get(op.path) ?? null);
                 runner.write(workspaceId, op.path, value);
                 truth.set(op.path, value);
               }
 
               break;
             }
+
             case "stop": {
               if (!awake) {
                 break;
@@ -215,6 +221,7 @@ describe("ownership model", () => {
 
               break;
             }
+
             case "evict":
               // Evicting an object that is not running is a no-op for the laws.
               await evictDurableObject(stub).catch(() => undefined);

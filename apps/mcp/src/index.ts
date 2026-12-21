@@ -35,6 +35,7 @@ import { logCostEvent } from "./telemetry.ts";
 import { buildWorkspaceDoName } from "./workspace-rpc.ts";
 
 export { RepoRunnerDO } from "./repo-runner-do.ts";
+
 export { WorkspaceDO } from "./workspace-do.ts";
 
 interface GitHubWebhookPayload {

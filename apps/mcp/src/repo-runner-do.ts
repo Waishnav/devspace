@@ -7,7 +7,6 @@ import {
   parseRunnerFrame,
   PING_MESSAGE,
   PONG_MESSAGE,
-  utf8ByteLength,
   type RunnerErrorBody,
   type RunnerResultBody,
   type RunnerToServerFrame,
@@ -15,7 +14,7 @@ import {
   type WorktreeSummary,
 } from "@devspace/core";
 import { account, createDb } from "@devspace/db";
-import type { Codespace, CodespacesClient } from "@devspace/github";
+import type { Codespace, CodespacesClient, CreateRepoCodespaceInput } from "@devspace/github";
 import { and, eq } from "drizzle-orm";
 import { codespacesPort, runGitHub } from "./codespaces-port.ts";
 import type { WorkerEnv } from "./env.ts";
@@ -27,6 +26,7 @@ import {
   type CodespaceLifecycle,
   type DestroyCodespaceRpcInput,
   type DestroyCodespaceRpcResult,
+  type DropWorkspaceRpcResult,
   type EnsureStartedRpcInput,
   type EnsureStartedRpcResult,
   type ExecOutcome,
@@ -48,25 +48,29 @@ import {
   type WorkspaceRef,
 } from "./repo-runner-rpc.ts";
 import { logCostEvent } from "./telemetry.ts";
-import { buildWorkspaceDoName, type RpcErrorResult, type RpcErrorStatus } from "./workspace-rpc.ts";
+import { buildWorkspaceDoName, type RpcErrorResult, type RpcErrorStatus, type WorkspaceOwner } from "./workspace-rpc.ts";
 
 // Budgets (docs/v2-plan.md, sections 5 and 6).
 export const DEFAULT_IDLE_STOP_MS = 5 * 60 * 1000;
 export const MAX_EXECS_PER_HOUR = 600;
 export const MAX_EXEC_WAIT_MS = 20_000;
+
 /** Mirrors the runner's worktree pool. */
 export const MAX_OWNED_WORKSPACES = 10;
 const DEFAULT_MACHINE = "basicLinux32gb";
+
 /** GitHub's own idle timer only fires if DevSpace's stop failed. */
 const GITHUB_BACKSTOP_IDLE_MINUTES = 15;
 const DEFAULT_RETENTION_DAYS = 7;
 const ACK_TIMEOUT_MS = 15_000;
 const FILE_OP_TIMEOUT_MS = 30_000;
 const HANDOFF_TIMEOUT_MS = 120_000;
+
 /** Output kept in memory per exec; anything older is replayed from the runner on demand. */
 const MAX_BUFFERED_OUTPUT_BYTES = 1024 * 1024;
 const MAX_BUFFERED_EXECS = 32;
 const EXEC_ROW_RETENTION_MS = 60 * 60 * 1000;
+
 /** Bound on prepare/claim attempts when edge edits race a handoff. */
 const MAX_CLAIM_ATTEMPTS = 3;
 
@@ -96,6 +100,8 @@ interface RunnerState {
 interface SocketAttachment {
   readonly codespaceName: string;
   readonly connectedAt: number;
+  /** Set once this socket's hello matched the authenticated Codespace; until then it is not the runner. */
+  readonly verified: boolean;
 }
 
 type OwnedRow = {
@@ -125,6 +131,8 @@ interface ExecBuffer {
 type RunnerReply = { readonly ok: true; readonly body: RunnerResultBody } | { readonly ok: false; readonly error: RunnerErrorBody | { readonly code: "unreachable" | "timeout"; readonly message: string } };
 
 type ServerRequest = Extract<ServerToRunnerFrame, { readonly id: string }>;
+
+type SyncBackResult = { outcome: SyncBackOutcome; applied: number; skipped: ReadonlyArray<{ path: string; reason: string }> };
 
 function utcDay(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
@@ -156,6 +164,11 @@ function runnerErrorStatus(code: string): RpcErrorStatus {
 }
 
 
+function readOutcome(stored: string | null): ExecOutcome | null {
+  // SAFETY: runner_execs.outcome is written only by this object, from an ExecOutcome.
+  return stored === null ? null : (JSON.parse(stored) as ExecOutcome);
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -176,6 +189,10 @@ const decoder = new TextDecoder();
  */
 export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   private starting: Promise<EnsureStartedRpcResult> | null = null;
+  /** Serializes everything that creates, starts, stops or deletes the Codespace. */
+  private lifecycleTail: Promise<void> = Promise.resolve();
+  /** Workspaces with a handoff in flight in this instance; their rows are not repaired underneath them. */
+  private readonly inFlight = new Set<string>();
   private readonly pending = new Map<string, { resolve: (reply: RunnerReply) => void; timer: ReturnType<typeof setTimeout> }>();
   private readonly buffers = new Map<string, ExecBuffer>();
   private readonly execWaiters = new Map<string, Set<() => void>>();
@@ -191,6 +208,10 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         organization_id TEXT NOT NULL,
         status TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runner_discards (
+        workspace_id TEXT PRIMARY KEY NOT NULL,
+        done INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS runner_execs (
         exec_id TEXT PRIMARY KEY NOT NULL,
@@ -259,6 +280,31 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     return state;
   }
 
+  /** For destructive calls: never creates state, and refuses any identity but the recorded one. */
+  private checkIdentity(identity: RunnerIdentity): RunnerState | RpcErrorResult {
+    const state = this.loadState();
+
+    if (!state) {
+      return fail(404, "This user has no Codespace for this repository.");
+    }
+
+    if (state.userId !== identity.userId || state.repo.toLowerCase() !== identity.repo.toLowerCase()) {
+      return fail(403, "This runner belongs to a different user or repository.");
+    }
+
+    return state;
+  }
+
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleTail.then(task);
+    this.lifecycleTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    return run;
+  }
+
   private ownedRows(): OwnedRow[] {
     return this.ctx.storage.sql
       .exec<OwnedRow>("SELECT workspace_id, organization_id, status FROM runner_workspaces ORDER BY workspace_id")
@@ -287,8 +333,125 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     this.ctx.storage.sql.exec("DELETE FROM runner_workspaces WHERE workspace_id = ?", workspaceId);
   }
 
-  /** Only `owned` workspaces accept runner calls: `claiming` and `releasing` mean the edge may hold the files. */
-  private requireOwned(ref: WorkspaceRef): OwnedRow | RpcErrorResult {
+  private isDiscarded(workspaceId: string): boolean {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM runner_discards WHERE workspace_id = ?", workspaceId).toArray().length > 0;
+  }
+
+  /**
+   * WorkspaceDO's marker is the truth; these rows are a cache of it. Re-read the marker and
+   * make the row agree: owned while the Codespace holds the workspace, absent otherwise.
+   * Returns the marker, or "gone" when the workspace no longer exists or is not this runner's.
+   */
+  private async reconcile(ref: WorkspaceRef): Promise<WorkspaceOwner | "gone"> {
+    const state = this.loadState();
+
+    if (!state) {
+      return "gone";
+    }
+
+    const read = await this.workspaceStub(ref)
+      .getHandoffOwnership({ organizationId: ref.organizationId, userId: state.userId, repo: state.repo })
+      .catch(() => null);
+
+    // Unknown: leave the cache alone rather than guess.
+    if (read === null || (!read.ok && read.status !== 404 && read.status !== 403)) {
+      return this.ownedRow(ref.workspaceId) ? "codespace" : "edge";
+    }
+
+    const owner = read.ok ? read.ownership.owner : "gone";
+
+    if (this.inFlight.has(ref.workspaceId)) {
+      return owner;
+    }
+
+    if (owner === "edge" || owner === "gone" || this.isDiscarded(ref.workspaceId)) {
+      this.deleteOwnedRow(ref.workspaceId);
+    } else {
+      this.setOwnedRow(ref, "owned");
+    }
+
+    return owner;
+  }
+
+  private async reconcileAll(): Promise<void> {
+    for (const row of this.ownedRows()) {
+      await this.reconcile({ organizationId: row.organization_id, workspaceId: row.workspace_id });
+    }
+  }
+
+  /** Discards the runner could not take yet (it was away) go out as soon as it is back. */
+  private async sendPendingDiscards(): Promise<void> {
+    const pending = this.ctx.storage.sql
+      .exec<{ readonly workspace_id: string }>("SELECT workspace_id FROM runner_discards WHERE done = 0")
+      .toArray();
+
+    for (const { workspace_id: workspaceId } of pending) {
+      await this.discardWorktree(workspaceId);
+    }
+  }
+
+  private async discardWorktree(workspaceId: string): Promise<boolean | null> {
+    const reply = await this.request({ type: "discard_worktree", id: crypto.randomUUID(), workspaceId }, HANDOFF_TIMEOUT_MS);
+
+    if (!reply.ok || reply.body.kind !== "discard_worktree") {
+      return null;
+    }
+
+    this.ctx.storage.sql.exec("UPDATE runner_discards SET done = 1 WHERE workspace_id = ?", workspaceId);
+    const state = this.loadState();
+
+    if (state?.hello) {
+      const worktrees = state.hello.worktrees.filter((entry) => entry.workspaceId !== workspaceId);
+      this.saveState({ ...state, hello: { ...state.hello, worktrees } });
+    }
+
+    return reply.body.removed;
+  }
+
+  /**
+   * The workspace is being deleted (its Codespace-only changes discarded): forget it here and
+   * have the runner remove its worktree, now or as soon as it reconnects. Afterwards nothing
+   * for this workspace is accepted. The Worker then calls WorkspaceDO.destroy with discard.
+   */
+  public async dropWorkspace(ref: WorkspaceRef): Promise<DropWorkspaceRpcResult> {
+    const row = this.ownedRow(ref.workspaceId);
+
+    if (row && row.organization_id !== ref.organizationId) {
+      return fail(403, "Forbidden: workspace belongs to a different organization.");
+    }
+
+    this.deleteOwnedRow(ref.workspaceId);
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO runner_discards (workspace_id, done) VALUES (?, 0)", ref.workspaceId);
+
+    const execIds = this.ctx.storage.sql
+      .exec<{ readonly exec_id: string }>("SELECT exec_id FROM runner_execs WHERE workspace_id = ?", ref.workspaceId)
+      .toArray();
+
+    for (const { exec_id: execId } of execIds) {
+      this.buffers.delete(execId);
+    }
+
+    this.ctx.storage.sql.exec("DELETE FROM runner_execs WHERE workspace_id = ?", ref.workspaceId);
+    const removed = this.runnerSocket() ? await this.discardWorktree(ref.workspaceId) : null;
+
+    return { ok: true, worktreeRemoved: removed };
+  }
+
+  /**
+   * Only `owned` workspaces accept runner calls: `claiming` and `releasing` mean the edge may
+   * hold the files. A row that disagrees with WorkspaceDO's marker is repaired first.
+   */
+  private async requireOwned(ref: WorkspaceRef): Promise<OwnedRow | RpcErrorResult> {
+    const cached = this.ownedRow(ref.workspaceId);
+
+    if (cached && cached.organization_id !== ref.organizationId) {
+      return fail(403, "Forbidden: workspace belongs to a different organization.");
+    }
+
+    if (!cached || cached.status !== "owned") {
+      await this.reconcile(ref);
+    }
+
     const row = this.ownedRow(ref.workspaceId);
 
     if (!row) {
@@ -346,9 +509,15 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   // Runner connection (WebSocket Hibernation)
   // -------------------------------------------------------------------------
 
+  private attachmentOf(socket: WebSocket): SocketAttachment | null {
+    // SAFETY: every accepted socket is given a SocketAttachment in fetch() before anything else.
+    return socket.deserializeAttachment() as SocketAttachment | null;
+  }
+
+  /** The runner: the open socket that proved itself with a valid hello. */
   private runnerSocket(): WebSocket | null {
     for (const socket of this.ctx.getWebSockets()) {
-      if (socket.readyState === WebSocket.OPEN) {
+      if (socket.readyState === WebSocket.OPEN && this.attachmentOf(socket)?.verified === true) {
         return socket;
       }
     }
@@ -385,19 +554,20 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return new Response("Another Codespace serves this repository.", { status: 409 });
     }
 
-    // At most one runner connection: the newest replaces any other.
+    // The live runner stays until the newcomer proves itself with a valid hello; at most one
+    // unproven newcomer waits beside it.
     for (const socket of this.ctx.getWebSockets()) {
-      socket.close(4001, "replaced by a newer runner connection");
+      if (this.attachmentOf(socket)?.verified !== true) {
+        socket.close(4001, "replaced by a newer connection");
+      }
     }
 
-    this.failPending("the runner reconnected");
-
     const pair = new WebSocketPair();
+    // SAFETY: a WebSocketPair always holds exactly the two ends, client first.
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-    const attachment: SocketAttachment = { codespaceName, connectedAt: Date.now() };
+    const attachment: SocketAttachment = { codespaceName, connectedAt: Date.now(), verified: false };
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(attachment);
-    this.saveState({ ...identity, codespaceName, hello: null });
 
     logCostEvent({ event: "runner.connected", objectId: this.ctx.id.toString(), origin: "request" });
 
@@ -405,7 +575,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   }
 
   override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== "string") {
+    // Binary messages are not frames.
+    if (message instanceof ArrayBuffer) {
       return;
     }
 
@@ -417,10 +588,21 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     const parsed = parseRunnerFrame(message);
+    const verified = this.attachmentOf(socket)?.verified === true;
 
     if (!parsed.ok) {
       logCostEvent({ event: "runner.invalid_frame", objectId: this.ctx.id.toString(), origin: "request", error: parsed.error });
 
+      // A reply we cannot accept still ends the wait for it.
+      if (verified && parsed.requestId !== undefined) {
+        this.settle(parsed.requestId, { ok: false, error: { code: "invalid_frame", message: parsed.error } });
+      }
+
+      return;
+    }
+
+    // Until its hello is accepted, a socket can say nothing else.
+    if (!verified && parsed.frame.type !== "hello") {
       return;
     }
 
@@ -430,73 +612,91 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   private async handleFrame(socket: WebSocket, frame: RunnerToServerFrame): Promise<void> {
     switch (frame.type) {
       case "hello": {
-        // SAFETY: every accepted socket gets a SocketAttachment in fetch().
-        const attachment = socket.deserializeAttachment() as SocketAttachment | null;
+        const attachment = this.attachmentOf(socket);
         const state = this.loadState();
 
         if (
           !state ||
           !attachment ||
           frame.codespaceName !== attachment.codespaceName ||
+          (state.codespaceName !== null && state.codespaceName !== attachment.codespaceName) ||
           frame.repository.toLowerCase() !== state.repo.toLowerCase()
         ) {
+          // Only the newcomer goes; a healthy runner is untouched.
           socket.close(4003, "hello does not match the authenticated Codespace");
 
           return;
         }
 
+        // Proven: it replaces any previous runner connection.
+        socket.serializeAttachment({ ...attachment, verified: true });
+
+        for (const other of this.ctx.getWebSockets()) {
+          if (other !== socket) {
+            other.close(4001, "replaced by a newer runner connection");
+          }
+        }
+
+        this.failPending("the runner reconnected");
         const nowMs = Date.now();
+        const wasStarting = state.lifecycle === "starting";
         this.saveState({
           ...state,
+          codespaceName: attachment.codespaceName,
           lifecycle: "running",
           runningSince: state.runningSince ?? nowMs,
           hello: { runnerVersion: frame.runnerVersion, worktrees: frame.worktrees, runningExecIds: frame.runningExecIds, at: nowMs },
         });
-        await this.touchActivity();
 
-        return;
-      }
-      case "result": {
-        const waiter = this.pending.get(frame.id);
-
-        if (waiter) {
-          this.pending.delete(frame.id);
-          clearTimeout(waiter.timer);
-          waiter.resolve(frame.ok ? { ok: true, body: frame.body } : { ok: false, error: frame.error });
+        // A Codespace DevSpace started coming up is activity; a reconnect of a running one is not.
+        if (wasStarting) {
+          await this.touchActivity();
         }
 
+        void this.sendPendingDiscards();
+
         return;
       }
+
+      case "result": {
+        this.settle(frame.id, frame.ok ? { ok: true, body: frame.body } : { ok: false, error: frame.error });
+
+        return;
+      }
+
       case "exec_output": {
         this.appendOutput(frame.execId, frame.offset, frame.data);
 
         return;
       }
+
       case "exec_result": {
-        const outcome: ExecOutcome = {
-          reason: frame.reason,
-          exitCode: frame.exitCode,
-          signal: frame.signal,
-          durationMs: frame.durationMs,
-          ...(frame.error === undefined ? {} : { error: frame.error }),
-        };
-        const buffer = this.buffers.get(frame.execId);
+        const base = { reason: frame.reason, exitCode: frame.exitCode, signal: frame.signal, durationMs: frame.durationMs };
+        const outcome: ExecOutcome = frame.error === undefined ? base : { ...base, error: frame.error };
 
-        if (buffer) {
-          buffer.outcome = outcome;
-        }
-
-        this.ctx.storage.sql.exec(
+        const finished = this.ctx.storage.sql.exec(
           "UPDATE runner_execs SET finished_at = ?, outcome = ? WHERE exec_id = ? AND finished_at IS NULL",
           Date.now(),
           JSON.stringify(outcome),
           frame.execId,
         );
-        this.wakeExecWaiters(frame.execId);
-        await this.touchActivity();
+
+        const buffer = this.buffers.get(frame.execId);
+
+        if (buffer && !buffer.outcome) {
+          buffer.outcome = outcome;
+          this.wakeExecWaiters(frame.execId);
+        }
+
+        // Only the end of a command DevSpace started, seen the first time, is activity:
+        // an unknown or replayed result never moves the idle deadline.
+        if (finished.rowsWritten > 0) {
+          await this.touchActivity();
+        }
 
         return;
       }
+
       case "ping":
         socket.send(PONG_MESSAGE);
 
@@ -510,15 +710,13 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     this.onSocketGone(socket, `closed ${code} ${reason}`);
   }
 
-  override async webSocketError(socket: WebSocket, error: unknown): Promise<void> {
-    this.onSocketGone(socket, error instanceof Error ? error.message : String(error));
+  override async webSocketError(socket: WebSocket): Promise<void> {
+    this.onSocketGone(socket, "socket error");
   }
 
   private onSocketGone(socket: WebSocket, detail: string): void {
-    // A replaced socket closing must not mark its successor disconnected.
-    const others = this.ctx.getWebSockets().filter((candidate) => candidate !== socket && candidate.readyState === WebSocket.OPEN);
-
-    if (others.length > 0) {
+    // An unproven newcomer, or a runner already replaced, leaving changes nothing.
+    if (this.attachmentOf(socket)?.verified !== true || this.runnerSocket() !== null) {
       return;
     }
 
@@ -540,6 +738,16 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
   }
 
+  private settle(id: string, reply: RunnerReply): void {
+    const waiter = this.pending.get(id);
+
+    if (waiter) {
+      this.pending.delete(id);
+      clearTimeout(waiter.timer);
+      waiter.resolve(reply);
+    }
+  }
+
   private request(frame: ServerRequest, timeoutMs: number): Promise<RunnerReply> {
     const socket = this.runnerSocket();
 
@@ -552,6 +760,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         this.pending.delete(frame.id);
         resolve({ ok: false, error: { code: "timeout", message: `The runner did not answer within ${timeoutMs} ms.` } });
       }, timeoutMs);
+
       this.pending.set(frame.id, { resolve, timer });
       socket.send(encodeRunnerFrame(frame));
     });
@@ -590,6 +799,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       idleStopAt: await this.ctx.storage.getAlarm(),
       secondsUsedToday: state ? (state.usageDay === utcDay(nowMs) ? state.secondsUsedToday : 0) : 0,
       execsThisHour: windowFresh ? state.execsInWindow : 0,
+      bufferedOutputBytes: [...this.buffers.values()].reduce((sum, buffer) => sum + buffer.endOffset - buffer.startOffset, 0),
     };
   }
 
@@ -603,7 +813,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return this.starting;
     }
 
-    const attempt = this.ensureStartedOnce(input, null);
+    const attempt = this.exclusive(() => this.ensureStartedOnce(input, null));
     this.starting = attempt;
 
     try {
@@ -669,16 +879,17 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return this.startKnown(client, adoptable);
     }
 
+    const createInput: CreateRepoCodespaceInput = {
+      repo: state.repo,
+      ref: input.ref,
+      machine: input.machine ?? DEFAULT_MACHINE,
+      idleTimeoutMinutes: GITHUB_BACKSTOP_IDLE_MINUTES,
+      retentionPeriodMinutes: Math.min(14, Math.max(1, input.retentionDays ?? DEFAULT_RETENTION_DAYS)) * 24 * 60,
+      displayName: DEVSPACE_CODESPACE_DISPLAY_NAME,
+    };
+
     const created = await runGitHub(
-      client.createRepoCodespace({
-        repo: state.repo,
-        ref: input.ref,
-        machine: input.machine ?? DEFAULT_MACHINE,
-        idleTimeoutMinutes: GITHUB_BACKSTOP_IDLE_MINUTES,
-        retentionPeriodMinutes: Math.min(14, Math.max(1, input.retentionDays ?? DEFAULT_RETENTION_DAYS)) * 24 * 60,
-        displayName: DEVSPACE_CODESPACE_DISPLAY_NAME,
-        ...(input.devcontainerPath === undefined ? {} : { devcontainerPath: input.devcontainerPath }),
-      }),
+      client.createRepoCodespace(input.devcontainerPath === undefined ? createInput : { ...createInput, devcontainerPath: input.devcontainerPath }),
     );
 
     if (!created.ok) {
@@ -758,15 +969,36 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return fail(409, "The runner is not connected; start the Codespace and wait for it.");
     }
 
-    const previous = this.ownedRow(input.workspaceId);
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM runner_discards WHERE workspace_id = ? AND done = 0", input.workspaceId).toArray().length > 0) {
+      return fail(409, "This workspace's worktree is still being discarded; retry shortly.");
+    }
 
-    if (previous && previous.organization_id !== input.organizationId) {
+    const cached = this.ownedRow(input.workspaceId);
+
+    if (cached && cached.organization_id !== input.organizationId) {
       return fail(403, "Forbidden: workspace belongs to a different organization.");
     }
 
-    if (!previous && this.ownedRows().length >= MAX_OWNED_WORKSPACES) {
-      return fail(409, `The Codespace already holds ${MAX_OWNED_WORKSPACES} workspaces.`);
+    if (!cached && this.ownedRows().length >= MAX_OWNED_WORKSPACES) {
+      // Rows are a cache: repair them before refusing for want of a slot.
+      await this.reconcileAll();
+
+      if (this.ownedRows().length >= MAX_OWNED_WORKSPACES) {
+        return fail(409, `The Codespace already holds ${MAX_OWNED_WORKSPACES} workspaces.`);
+      }
     }
+
+    this.inFlight.add(input.workspaceId);
+
+    try {
+      return await this.handoffInOnce(input, identity);
+    } finally {
+      this.inFlight.delete(input.workspaceId);
+    }
+  }
+
+  private async handoffInOnce(input: HandoffInRpcInput, identity: RunnerState): Promise<HandoffInRpcResult> {
+    const previous = this.ownedRow(input.workspaceId);
 
     const party = { organizationId: input.organizationId, userId: identity.userId, repo: identity.repo };
     const workspace = this.workspaceStub(input);
@@ -837,6 +1069,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
       if (claimed.ok) {
         this.setOwnedRow(input, "owned");
+        // A workspace id reused after a drop starts clean.
+        this.ctx.storage.sql.exec("DELETE FROM runner_discards WHERE workspace_id = ?", input.workspaceId);
         await this.touchActivity();
         logCostEvent({ event: "runner.handoff_in", operationId: input.operationId, objectId: this.ctx.id.toString(), organizationId: input.organizationId, origin: "rpc", dirtyFiles: applied, terminalReason: mode });
 
@@ -872,7 +1106,17 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   }
 
   /** Codespace -> edge for one workspace. Sequential by design; never run two at once. */
-  private async syncBack(row: OwnedRow, state: RunnerState): Promise<{ outcome: SyncBackOutcome; applied: number; skipped: ReadonlyArray<{ path: string; reason: string }> }> {
+  private async syncBack(row: OwnedRow, state: RunnerState): Promise<SyncBackResult> {
+    this.inFlight.add(row.workspace_id);
+
+    try {
+      return await this.syncBackOnce(row, state);
+    } finally {
+      this.inFlight.delete(row.workspace_id);
+    }
+  }
+
+  private async syncBackOnce(row: OwnedRow, state: RunnerState): Promise<SyncBackResult> {
     const ref = { organizationId: row.organization_id, workspaceId: row.workspace_id };
     const party = { organizationId: row.organization_id, userId: state.userId, repo: state.repo };
     const workspace = this.workspaceStub(ref);
@@ -896,9 +1140,10 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     const body = reply.body;
+
     const applied = await workspace
       .applyHandoffOut({ ...party, baseSha: body.baseSha, files: body.files, skipped: body.skipped })
-      .catch((err: unknown) => fail(500, err instanceof Error ? err.message : String(err)));
+      .catch(() => fail(500, "WorkspaceDO could not apply the sync-back."));
 
     if (applied.ok && applied.ownership.owner === "edge") {
       this.deleteOwnedRow(row.workspace_id);
@@ -933,7 +1178,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
   /** Explicit sync-back of one workspace, without stopping the Codespace. */
   public async handoffOut(ref: WorkspaceRef): Promise<HandoffOutRpcResult> {
-    const row = this.requireOwned(ref);
+    const row = await this.requireOwned(ref);
 
     if ("ok" in row) {
       return row;
@@ -969,6 +1214,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     const connected = this.isConnected(state);
+    await this.reconcileAll();
 
     for (const row of this.ownedRows()) {
       if (connected) {
@@ -1015,16 +1261,52 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   }
 
   public async stopNow(input: StopRpcInput): Promise<StopRpcResult> {
-    const result = await this.syncBackAndStop("rpc", input.githubToken);
+    const identity = this.checkIdentity(input);
+
+    if ("ok" in identity) {
+      return identity;
+    }
+
+    const result = await this.exclusive(() => this.syncBackAndStop("rpc", input.githubToken));
 
     return { ok: true, ...result };
   }
 
   public async destroyCodespace(input: DestroyCodespaceRpcInput): Promise<DestroyCodespaceRpcResult> {
+    const identity = this.checkIdentity(input);
+
+    if ("ok" in identity) {
+      return identity;
+    }
+
+    return this.exclusive(() => this.destroyOnce(input));
+  }
+
+  /**
+   * Syncs back what it can, then deletes the Codespace. Works from WorkspaceDO's markers, not
+   * only from this object's rows: the caller lists the workspaces it knows (from D1), and every
+   * one still held by the Codespace afterwards is either the reason for a refusal or, with
+   * force, released to the edge.
+   */
+  private async destroyOnce(input: DestroyCodespaceRpcInput): Promise<DestroyCodespaceRpcResult> {
     const state = this.loadState();
 
-    if (!state?.codespaceName) {
+    if (!state) {
       return { ok: true, deleted: false, discarded: [] };
+    }
+
+    const targets = new Map<string, WorkspaceRef>();
+
+    for (const row of this.ownedRows()) {
+      targets.set(row.workspace_id, { organizationId: row.organization_id, workspaceId: row.workspace_id });
+    }
+
+    for (const ref of input.workspaces ?? []) {
+      targets.set(ref.workspaceId, ref);
+    }
+
+    for (const ref of targets.values()) {
+      await this.reconcile(ref);
     }
 
     if (this.isConnected(state)) {
@@ -1033,42 +1315,87 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       }
     }
 
-    const stranded = this.ownedRows().map((row) => row.workspace_id);
+    const stranded: WorkspaceRef[] = [];
 
-    if (stranded.length > 0 && !input.force) {
-      return fail(409, `Workspaces ${stranded.join(", ")} hold changes that exist only in the Codespace; destroying it needs force.`);
+    for (const ref of targets.values()) {
+      const owner = await this.reconcile(ref);
+
+      if (owner === "codespace" || owner === "needs_wake") {
+        stranded.push(ref);
+      }
     }
 
-    this.sendFrame({ type: "shutdown", reason: "codespace deleted" });
-    const deleted = await runGitHub(codespacesPort().client(input.githubToken).deleteCodespace(state.codespaceName));
+    if (stranded.length > 0 && !input.force) {
+      const ids = stranded.map((ref) => ref.workspaceId).join(", ");
 
-    if (!deleted.ok && deleted.error.status !== 404) {
-      return fail(503, `GitHub could not delete the Codespace: ${deleted.error.message}`);
+      return fail(409, `Workspaces ${ids} hold changes that exist only in the Codespace; destroying it needs force.`);
+    }
+
+    let deleted = false;
+
+    if (state.codespaceName) {
+      this.sendFrame({ type: "shutdown", reason: "codespace deleted" });
+      const result = await runGitHub(codespacesPort().client(input.githubToken).deleteCodespace(state.codespaceName));
+
+      // Still there: it still holds those files, so nothing is released.
+      if (!result.ok && result.error.status !== 404) {
+        return fail(503, `GitHub could not delete the Codespace: ${result.error.message}`);
+      }
+
+      deleted = true;
+    }
+
+    const reason = "The Codespace was destroyed; changes that existed only there were discarded.";
+
+    for (const ref of stranded) {
+      await this.workspaceStub(ref)
+        .releaseToEdge({ organizationId: ref.organizationId, userId: state.userId, repo: state.repo, reason })
+        .catch(() => undefined);
+      this.deleteOwnedRow(ref.workspaceId);
     }
 
     for (const socket of this.ctx.getWebSockets()) {
       socket.close(1000, "codespace deleted");
     }
 
-    const discarded = await this.forgetCodespace("The Codespace was destroyed; changes that existed only there were discarded.");
+    await this.forgetCodespace(reason);
 
-    return { ok: true, deleted: true, discarded };
+    return { ok: true, deleted, discarded: stranded.map((ref) => ref.workspaceId) };
   }
 
+  /** Destroy then create, as one step of the same single flight as ensureStarted. */
   public async rebuild(input: RebuildRpcInput): Promise<EnsureStartedRpcResult> {
     if (!this.isCodespacesEnabled()) {
       return fail(503, "Codespace mode is disabled.");
     }
 
-    const previousName = this.loadState()?.codespaceName ?? null;
-    const destroyed = await this.destroyCodespace(input);
+    const identity = this.loadState() ? this.checkIdentity(input) : this.requireIdentity(input);
 
-    if (!destroyed.ok) {
-      return destroyed;
+    if ("ok" in identity) {
+      return identity;
     }
 
-    // GitHub deletes asynchronously; the old Codespace may still be listed.
-    return this.ensureStartedOnce(input, previousName);
+    const attempt = this.exclusive(async (): Promise<EnsureStartedRpcResult> => {
+      const previousName = this.loadState()?.codespaceName ?? null;
+      const destroyed = await this.destroyOnce(input);
+
+      if (!destroyed.ok) {
+        return destroyed;
+      }
+
+      // GitHub deletes asynchronously; the old Codespace may still be listed.
+      return this.ensureStartedOnce(input, previousName);
+    });
+
+    this.starting = attempt;
+
+    try {
+      return await attempt;
+    } finally {
+      if (this.starting === attempt) {
+        this.starting = null;
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1076,7 +1403,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   // -------------------------------------------------------------------------
 
   public async fileOp(input: FileOpRpcInput): Promise<FileOpRpcResult> {
-    const row = this.requireOwned(input);
+    const row = await this.requireOwned(input);
 
     if ("ok" in row) {
       return row;
@@ -1091,6 +1418,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   private hasRunningExec(workspaceId?: string): boolean {
     // The runner kills every command by MAX_EXEC_TIMEOUT_MS; older unfinished rows belong to a runner that died.
     const cutoff = Date.now() - MAX_EXEC_TIMEOUT_MS - 60_000;
+
     const rows = workspaceId
       ? this.ctx.storage.sql.exec<{ readonly n: number }>(
           "SELECT COUNT(*) AS n FROM runner_execs WHERE finished_at IS NULL AND started_at > ? AND workspace_id = ?",
@@ -1103,7 +1431,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   }
 
   public async exec(input: ExecRpcInput): Promise<ExecRpcResult> {
-    const row = this.requireOwned(input);
+    const row = await this.requireOwned(input);
 
     if ("ok" in row) {
       return row;
@@ -1138,15 +1466,10 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     );
     this.resetBuffer(execId, 0);
 
+    const request: ServerRequest = { type: "exec_request", id: crypto.randomUUID(), execId, workspaceId: input.workspaceId, command: input.command };
+
     const ack = await this.request(
-      {
-        type: "exec_request",
-        id: crypto.randomUUID(),
-        execId,
-        workspaceId: input.workspaceId,
-        command: input.command,
-        ...(input.timeoutMs === undefined ? {} : { timeoutMs: Math.min(MAX_EXEC_TIMEOUT_MS, Math.max(1, input.timeoutMs)) }),
-      },
+      input.timeoutMs === undefined ? request : { ...request, timeoutMs: Math.min(MAX_EXEC_TIMEOUT_MS, Math.max(1, input.timeoutMs)) },
       ACK_TIMEOUT_MS,
     );
 
@@ -1175,13 +1498,14 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
     }
 
     const fromOffset = Math.max(0, input.fromOffset ?? 0);
-    const stored = row.outcome ? (JSON.parse(row.outcome) as ExecOutcome) : null;
+    const stored = readOutcome(row.outcome);
     const buffer = this.buffers.get(input.execId);
     let waitMs = input.waitMs;
 
     // Output that is not in memory (hibernation, eviction, or older than the buffer) is replayed by the runner.
     if (!buffer || fromOffset < buffer.startOffset) {
       const replay = this.resetBuffer(input.execId, fromOffset);
+
       const reply = await this.request(
         {
           type: "exec_request",
@@ -1284,6 +1608,15 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       buffer.startOffset = at;
     }
 
+    // The cap holds even for one chunk: keep only its tail.
+    if (bytes.byteLength > MAX_BUFFERED_OUTPUT_BYTES) {
+      const excess = bytes.byteLength - MAX_BUFFERED_OUTPUT_BYTES;
+      bytes = bytes.subarray(excess);
+      at += excess;
+      buffer.chunks = [];
+      buffer.startOffset = at;
+    }
+
     buffer.chunks.push({ offset: at, bytes });
     buffer.endOffset = at + bytes.byteLength;
 
@@ -1333,7 +1666,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
   private execView(execId: string, fromOffset: number): ExecRpcResult {
     const buffer = this.buffers.get(execId);
     const row = this.execRow(execId);
-    const outcome = buffer?.outcome ?? (row?.outcome ? (JSON.parse(row.outcome) as ExecOutcome) : null);
+    const outcome = buffer?.outcome ?? readOutcome(row?.outcome ?? null);
 
     if (!buffer) {
       return { ok: true, execId, status: outcome ? "finished" : "running", output: "", fromOffset, nextOffset: fromOffset, truncated: true, outcome };
@@ -1402,7 +1735,8 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       return;
     }
 
-    if (this.hasRunningExec()) {
+    // A command can only be running on a runner that is there.
+    if (this.isConnected(state) && this.hasRunningExec()) {
       // Its exec_result is activity and arms a fresh alarm; if the runner died instead,
       // GitHub's idle timer stops the Codespace.
       logCostEvent({ event: "runner.alarm.skipped", objectId: this.ctx.id.toString(), origin: "alarm", terminalReason: "command_running" });
@@ -1412,7 +1746,7 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     try {
       const token = await this.tokenForUser(state.userId).catch(() => null);
-      await this.syncBackAndStop("alarm", token);
+      await this.exclusive(() => this.syncBackAndStop("alarm", token));
     } catch (err) {
       logCostEvent({ event: "runner.alarm.failed", objectId: this.ctx.id.toString(), origin: "alarm", error: err instanceof Error ? err.message : String(err) });
     }

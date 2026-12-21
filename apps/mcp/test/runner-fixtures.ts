@@ -41,9 +41,9 @@ export class FakeGitHub {
 
   /** Codespaces that exist (not deleted) for a repository, as GitHub would list them. */
   live(repo?: string): Codespace[] {
-    return [...this.codespaces.values()]
-      .map((entry) => entry.codespace)
-      .filter((codespace) => !repo || codespace.repoFullName.toLowerCase() === repo.toLowerCase());
+    return [...this.codespaces.values()].flatMap((entry) =>
+      !repo || entry.codespace.repoFullName.toLowerCase() === repo.toLowerCase() ? [entry.codespace] : [],
+    );
   }
 
   setState(name: string, state: CodespaceState): void {
@@ -94,14 +94,15 @@ export class FakeGitHub {
     return {
       listRepoCodespaces: (repo) =>
         call("listRepoCodespaces", (owner) =>
-          [...this.codespaces.values()]
-            .filter((entry) => entry.ownerGithubId === owner && entry.codespace.repoFullName.toLowerCase() === repo.toLowerCase())
-            .map((entry) => entry.codespace),
+          [...this.codespaces.values()].flatMap((entry) =>
+            entry.ownerGithubId === owner && entry.codespace.repoFullName.toLowerCase() === repo.toLowerCase() ? [entry.codespace] : [],
+          ),
         ),
       createRepoCodespace: (input) =>
         call("createRepoCodespace", (owner) => {
           this.serial += 1;
           const name = `cs-${this.serial}-${Math.random().toString(36).slice(2, 8)}`;
+
           const codespace: Codespace = {
             name,
             displayName: input.displayName ?? null,
@@ -116,6 +117,7 @@ export class FakeGitHub {
             createdAt: new Date().toISOString(),
             lastUsedAt: new Date().toISOString(),
           };
+
           this.codespaces.set(name, { codespace, ownerGithubId: owner });
 
           return codespace;
@@ -198,11 +200,14 @@ export function workspaceStub(organizationId: string, workspaceId: string) {
   return env.WORKSPACE_DO.getByName(buildWorkspaceDoName(organizationId, workspaceId));
 }
 
-export const BASE_FILES: Readonly<Record<string, string>> = {
+const BASE_FILE_ENTRIES = {
   "README.md": "# fixture\n",
   "src/a.ts": "export const a = 1;\n",
   "src/b.ts": "export const b = 2;\n",
 };
+
+/** The repository's files at BASE_SHA, as both sides see them at the start. */
+export const BASE_FILES: ReadonlyMap<string, string> = new Map(Object.entries(BASE_FILE_ENTRIES));
 
 export async function seedWorkspace(organizationId: string, workspaceId: string, userId: string, repo: string): Promise<void> {
   const result = await workspaceStub(organizationId, workspaceId).hydrateFromSnapshot({
@@ -214,7 +219,7 @@ export async function seedWorkspace(organizationId: string, workspaceId: string,
     baseRef: "main",
     baseSha: BASE_SHA,
     skippedFilesCount: 0,
-    files: Object.entries(BASE_FILES).map(([path, content]) => ({ path, content })),
+    files: [...BASE_FILES].map(([path, content]) => ({ path, content })),
   });
 
   if (!result.ok) {
@@ -317,7 +322,7 @@ export class FakeRunner {
     socket.accept();
     this.socket = socket;
     socket.addEventListener("message", (event) => {
-      if (typeof event.data === "string") {
+      if (!(event.data instanceof ArrayBuffer)) {
         this.handle(event.data);
       }
     });
@@ -347,8 +352,13 @@ export class FakeRunner {
         handedOut: sameFiles(worktree.files, worktree.synced),
         lastUsedAt: worktree.lastUsedAt,
       })),
-      runningExecIds: [...this.execs.entries()].filter(([, exec]) => !exec.result).map(([id]) => id),
+      runningExecIds: [...this.execs.entries()].flatMap(([id, exec]) => (exec.result ? [] : [id])),
     });
+  }
+
+  /** Sends any text, valid frame or not, as the runner would put it on the wire. */
+  sendRaw(text: string): void {
+    this.socket?.send(text);
   }
 
   disconnect(): void {
@@ -438,7 +448,7 @@ export class FakeRunner {
     switch (frame.type) {
       case "handoff_in": {
         const existing = this.worktrees.get(frame.workspaceId);
-        const target: Files = new Map(Object.entries(BASE_FILES));
+        const target: Files = new Map(BASE_FILES);
 
         for (const file of frame.files) {
           if (file.content === null) {
@@ -476,6 +486,7 @@ export class FakeRunner {
 
         return;
       }
+
       case "handoff_out": {
         const worktree = this.worktrees.get(frame.workspaceId);
 
@@ -528,6 +539,7 @@ export class FakeRunner {
 
         return;
       }
+
       case "handoff_ack": {
         const worktree = this.worktrees.get(frame.workspaceId);
         const released = worktree?.reported?.tree === frame.tree;
@@ -542,6 +554,7 @@ export class FakeRunner {
 
         return;
       }
+
       case "file_op": {
         const worktree = this.worktrees.get(frame.workspaceId);
 
@@ -570,6 +583,7 @@ export class FakeRunner {
 
         return;
       }
+
       case "exec_request": {
         const known = this.execs.get(frame.execId);
 
@@ -620,6 +634,7 @@ export class FakeRunner {
 
         return;
       }
+
       case "cancel": {
         const exec = this.execs.get(frame.execId);
 
@@ -630,6 +645,21 @@ export class FakeRunner {
 
         return;
       }
+
+      case "discard_worktree": {
+        // The workspace was deleted: its worktree goes, synced or not, and its commands stop.
+        for (const [execId, exec] of this.execs) {
+          if (exec.workspaceId === frame.workspaceId) {
+            this.execs.delete(execId);
+          }
+        }
+
+        const removed = this.worktrees.delete(frame.workspaceId);
+        this.reply(frame.id, { kind: "discard_worktree", workspaceId: frame.workspaceId, removed });
+
+        return;
+      }
+
       case "shutdown":
         this.shutdownReceived += 1;
 
