@@ -2,6 +2,7 @@ import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   applyEdits,
+  computeDirtyWorkspaceDiff,
   computeWorkspaceDiff,
   detectRepoSetupState,
   distillCiLog,
@@ -74,6 +75,29 @@ describe("@devspace/core", () => {
     expect(diff.totalAdditions).toBe(2);
     expect(diff.totalDeletions).toBe(2);
     expect(diff.unifiedDiff).toContain("DevSpace v2");
+  });
+
+  it("computes O(D) dirty-only diffs and omits reverted files", () => {
+    const diff = computeDirtyWorkspaceDiff({
+      workspaceId: "ws_dirty",
+      repo: "wyomlabs/devspace",
+      baseRef: "main",
+      baseSha: "abc1234",
+      entries: [
+        { path: "reverted.ts", existed: true, baseContent: "same\n", currentContent: "same\n" },
+        { path: "modified.ts", existed: true, baseContent: "old\n", currentContent: "new\n" },
+        { path: "added.ts", existed: false, baseContent: null, currentContent: "created\n" },
+        { path: "deleted.ts", existed: true, baseContent: "gone\n", currentContent: null },
+      ],
+    });
+
+    expect(diff.files.map((item) => `${item.kind}:${item.path}`)).toEqual([
+      "added:added.ts",
+      "deleted:deleted.ts",
+      "modified:modified.ts",
+    ]);
+    expect(diff.totalAdditions).toBe(2);
+    expect(diff.totalDeletions).toBe(2);
   });
 
   it("distills noisy GitHub Actions logs into concise error lines", () => {

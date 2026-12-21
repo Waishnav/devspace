@@ -2,6 +2,8 @@ export * from "./edits.ts";
 
 export * from "./errors.ts";
 
+export * from "./limits.ts";
+
 export * from "./log-distiller.ts";
 
 export * from "./redirects.ts";

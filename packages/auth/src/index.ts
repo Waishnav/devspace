@@ -1,6 +1,8 @@
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { type DevSpaceDb, member, organization, schema } from "./db-helpers.ts";
 import { betterAuth } from "better-auth";
+import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
+import { z } from "zod";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { jwt, organization as organizationPlugin } from "better-auth/plugins";
 
@@ -10,6 +12,8 @@ export interface CreateAuthConfig {
   readonly secret: string;
   readonly githubClientId: string;
   readonly githubClientSecret: string;
+  /** The MCP endpoint URL. MCP clients name it as the OAuth `resource` they want a token for. */
+  readonly mcpResource: string;
   readonly loginPage?: string;
   readonly consentPage?: string;
   readonly trustedOrigins?: ReadonlyArray<string>;
@@ -79,6 +83,12 @@ export function createAuth(config: CreateAuthConfig) {
         consentPage: config.consentPage ?? "/consent",
         allowDynamicClientRegistration: true,
         allowUnauthenticatedClientRegistration: true,
+        // Without this, an authorize request carrying `resource=<mcp url>` (which
+        // spec-following MCP hosts send) is rejected with `invalid_target`.
+        resources: [config.mcpResource],
+        // Hosts register themselves dynamically; link each new client to the MCP
+        // resource so it may ask for a token scoped to it.
+        clientRegistrationDefaultResources: [config.mcpResource],
         scopes: ["openid", "profile", "email", "offline_access", "mcp:read", "mcp:write"],
       }),
     ],
@@ -86,3 +96,52 @@ export function createAuth(config: CreateAuthConfig) {
 }
 
 export type DevSpaceAuth = ReturnType<typeof createAuth>;
+
+const McpAccessTokenPayload = z.object({
+  sub: z.string().min(1),
+  scope: z.string().optional(),
+});
+
+export interface McpAccessTokenClaims {
+  readonly userId: string;
+  readonly scopes: ReadonlyArray<string>;
+}
+
+/**
+ * Verifies an access token this server issued for the MCP resource.
+ *
+ * Tokens requested with `resource=<mcp url>` are signed JWTs, so they are checked
+ * against the server's own signing keys (no network call) for signature, expiry,
+ * issuer and audience. Returns null for anything that does not verify.
+ *
+ * Tradeoff: a JWT stays valid until it expires even if the session behind it is
+ * revoked; keep access-token lifetimes short.
+ */
+export async function verifyMcpAccessToken(
+  auth: DevSpaceAuth,
+  token: string,
+  expected: { readonly issuer: string; readonly audience: string },
+): Promise<McpAccessTokenClaims | null> {
+  try {
+    // SAFETY: the jwt plugin's /jwks endpoint returns a JSON Web Key Set.
+    const jwks = (await auth.api.getJwks()) as JSONWebKeySet;
+
+    const { payload } = await jwtVerify(token, createLocalJWKSet(jwks), {
+      issuer: expected.issuer,
+      audience: expected.audience,
+    });
+
+    const claims = McpAccessTokenPayload.safeParse(payload);
+
+    if (!claims.success) {
+      return null;
+    }
+
+    return {
+      userId: claims.data.sub,
+      scopes: (claims.data.scope ?? "").split(" ").filter((scope) => scope.length > 0),
+    };
+  } catch {
+    return null;
+  }
+}

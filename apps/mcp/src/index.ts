@@ -1,11 +1,10 @@
-import { createAuth } from "@devspace/auth";
+import { createAuth, verifyMcpAccessToken } from "@devspace/auth";
 import type { AuthenticatedPrincipal, OrgRole } from "@devspace/core";
 import {
   account,
   createDb,
   githubInstallation,
   member,
-  oauthAccessToken,
   verifyRun,
   workspace,
 } from "@devspace/db";
@@ -17,6 +16,8 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { WorkerEnv } from "./env.ts";
 import { createDevSpaceMcpServer } from "./mcp-server.ts";
+import { logCostEvent } from "./telemetry.ts";
+import { buildWorkspaceDoName } from "./workspace-rpc.ts";
 
 export { WorkspaceDO } from "./workspace-do.ts";
 
@@ -48,6 +49,7 @@ function buildAuth(env: WorkerEnv) {
     secret: env.BETTER_AUTH_SECRET,
     githubClientId: env.GITHUB_CLIENT_ID,
     githubClientSecret: env.GITHUB_CLIENT_SECRET,
+    mcpResource: `${env.MCP_PUBLIC_URL}/mcp`,
     loginPage: `${env.APP_URL}/login`,
     consentPage: `${env.APP_URL}/consent`,
     trustedOrigins: [env.APP_URL, env.MCP_PUBLIC_URL],
@@ -62,11 +64,60 @@ function parseOrgRole(role: string | undefined): OrgRole {
   return "member";
 }
 
+async function constantTimeSecretEquals(provided: string, expected: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+
+  const [providedHash, expectedHash] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(provided)),
+    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
+  ]);
+
+  return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
+}
+
+async function verifyWorkspaceExistsForOrg(
+  env: WorkerEnv,
+  organizationId: string,
+  workspaceId: string,
+): Promise<"found" | "not_found" | "db_unavailable"> {
+  try {
+    const db = createDb(env.DB);
+
+    const rows = await db
+      .select({ id: workspace.id, status: workspace.status })
+      .from(workspace)
+      .where(and(eq(workspace.id, workspaceId), eq(workspace.organizationId, organizationId)))
+      .limit(1);
+
+    const row = rows[0];
+
+    if (!row || row.status === "expired") {
+      return "not_found";
+    }
+
+    return "found";
+  } catch (err) {
+    logCostEvent({
+      event: "workspace.d1_lookup_failed",
+      organizationId,
+      origin: "request",
+      error: err instanceof Error ? err.message : String(err),
+    });
+
+    return "db_unavailable";
+  }
+}
+
 async function resolvePrincipal(request: Request, env: WorkerEnv): Promise<AuthenticatedPrincipal | null> {
   const authHeader = request.headers.get("authorization") ?? "";
   const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
 
-  if (env.DEVSPACE_DEV_TOKEN && bearerToken.length > 0 && bearerToken === env.DEVSPACE_DEV_TOKEN) {
+  if (
+    env.DEVSPACE_DEV_TOKEN &&
+    env.DEVSPACE_DEV_TOKEN.length > 0 &&
+    bearerToken.length > 0 &&
+    (await constantTimeSecretEquals(bearerToken, env.DEVSPACE_DEV_TOKEN))
+  ) {
     return {
       userId: "user_local_dev",
       organizationId: "org_local_dev",
@@ -80,16 +131,15 @@ async function resolvePrincipal(request: Request, env: WorkerEnv): Promise<Authe
 
   if (bearerToken.length > 0) {
     try {
-      const tokenRows = await db
-        .select()
-        .from(oauthAccessToken)
-        .where(eq(oauthAccessToken.token, bearerToken))
-        .limit(1);
+      // MCP hosts present a JWT issued for the MCP resource. Looking the raw bearer
+      // up in oauth_access_token never matched: Better Auth stores those hashed.
+      const claims = await verifyMcpAccessToken(buildAuth(env), bearerToken, {
+        issuer: `${env.MCP_PUBLIC_URL}/api/auth`,
+        audience: `${env.MCP_PUBLIC_URL}/mcp`,
+      });
 
-      const tokenRecord = tokenRows[0];
-
-      if (tokenRecord?.userId) {
-        const userId = tokenRecord.userId;
+      if (claims) {
+        const userId = claims.userId;
         const memberRows = await db.select().from(member).where(eq(member.userId, userId)).limit(1);
 
         const ghRows = await db
@@ -103,10 +153,16 @@ async function resolvePrincipal(request: Request, env: WorkerEnv): Promise<Authe
           organizationId: memberRows[0]?.organizationId ?? "org_personal",
           role: parseOrgRole(memberRows[0]?.role),
           githubLogin: ghRows[0]?.accountId ?? userId,
-          githubToken: ghRows[0]?.accessToken ?? env.GITHUB_TOKEN,
+          githubToken: ghRows[0]?.accessToken ?? undefined,
         };
       }
-    } catch {
+    } catch (err) {
+      logCostEvent({
+        event: "auth.bearer_lookup_failed",
+        origin: "request",
+        error: err instanceof Error ? err.message : String(err),
+      });
+
       return null;
     }
   }
@@ -118,7 +174,15 @@ async function resolvePrincipal(request: Request, env: WorkerEnv): Promise<Authe
 
     if (session?.user) {
       const userId = session.user.id;
-      const memberRows = await db.select().from(member).where(eq(member.userId, userId)).limit(1);
+      const activeOrgId = session.session.activeOrganizationId;
+
+      const memberRows = activeOrgId
+        ? await db
+            .select()
+            .from(member)
+            .where(and(eq(member.userId, userId), eq(member.organizationId, activeOrgId)))
+            .limit(1)
+        : await db.select().from(member).where(eq(member.userId, userId)).limit(1);
 
       const ghRows = await db
         .select()
@@ -128,13 +192,19 @@ async function resolvePrincipal(request: Request, env: WorkerEnv): Promise<Authe
 
       return {
         userId,
-        organizationId: session.session.activeOrganizationId ?? memberRows[0]?.organizationId ?? "org_personal",
+        organizationId: memberRows[0]?.organizationId ?? activeOrgId ?? "org_personal",
         role: parseOrgRole(memberRows[0]?.role),
         githubLogin: session.user.name,
-        githubToken: ghRows[0]?.accessToken ?? env.GITHUB_TOKEN,
+        githubToken: ghRows[0]?.accessToken ?? undefined,
       };
     }
-  } catch {
+  } catch (err) {
+    logCostEvent({
+      event: "auth.session_lookup_failed",
+      origin: "request",
+      error: err instanceof Error ? err.message : String(err),
+    });
+
     return null;
   }
 
@@ -211,7 +281,18 @@ app.all("/mcp", async (c) => {
     );
   }
 
-  const server = createDevSpaceMcpServer(c.env, principal);
+  let waitUntil: ((task: Promise<void>) => void) | undefined;
+
+  try {
+    const executionCtx = c.executionCtx;
+    waitUntil = (task) => {
+      executionCtx.waitUntil(task);
+    };
+  } catch {
+    waitUntil = undefined;
+  }
+
+  const server = createDevSpaceMcpServer(c.env, principal, waitUntil);
 
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -264,19 +345,38 @@ app.get("/api/github/installations", async (c) => {
       .where(eq(githubInstallation.organizationId, principal.organizationId));
 
     return c.json({ installations: rows, installUrl });
-  } catch {
+  } catch (err) {
+    logCostEvent({
+      event: "github.installations.query_failed",
+      organizationId: principal.organizationId,
+      origin: "request",
+      error: err instanceof Error ? err.message : String(err),
+    });
+
     return c.json({ installations: [], installUrl });
   }
 });
 
 app.get("/api/github/install-callback", async (c) => {
+  const principal = await resolvePrincipal(c.req.raw, c.env);
+
+  if (!principal) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  if (principal.role !== "owner" && principal.role !== "admin") {
+    return c.json({ error: "Forbidden: only organization owners or admins can link GitHub installations." }, 403);
+  }
+
   const installationIdRaw = c.req.query("installation_id") ?? "";
   const orgIdParam = c.req.query("state") ?? "";
   const installationId = Number(installationIdRaw);
-  const principal = await resolvePrincipal(c.req.raw, c.env);
-  const targetOrgId = orgIdParam.length > 0 ? orgIdParam : (principal?.organizationId ?? "");
 
-  if (Number.isInteger(installationId) && installationId > 0 && targetOrgId.length > 0) {
+  if (orgIdParam.length > 0 && orgIdParam !== principal.organizationId) {
+    return c.json({ error: "Forbidden: installation state does not match active organization." }, 403);
+  }
+
+  if (Number.isInteger(installationId) && installationId > 0) {
     const db = createDb(c.env.DB);
     const now = new Date();
 
@@ -285,19 +385,24 @@ app.get("/api/github/install-callback", async (c) => {
         .insert(githubInstallation)
         .values({
           id: `ghi_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
-          organizationId: targetOrgId,
+          organizationId: principal.organizationId,
           installationId,
-          accountLogin: principal?.githubLogin ?? "github-org",
+          accountLogin: principal.githubLogin,
           accountType: "Organization",
           createdAt: now,
           updatedAt: now,
         })
         .onConflictDoUpdate({
           target: githubInstallation.installationId,
-          set: { organizationId: targetOrgId, updatedAt: now },
+          set: { organizationId: principal.organizationId, updatedAt: now },
         });
-    } catch {
-      // Ignore if D1 isn't migrated yet.
+    } catch (err) {
+      logCostEvent({
+        event: "github.install_callback.d1_failed",
+        organizationId: principal.organizationId,
+        origin: "request",
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -317,12 +422,19 @@ app.get("/api/workspaces", async (c) => {
     const rows = await db
       .select()
       .from(workspace)
-      .where(eq(workspace.organizationId, principal.organizationId))
+      .where(and(eq(workspace.organizationId, principal.organizationId), eq(workspace.status, "active")))
       .orderBy(desc(workspace.updatedAt))
       .limit(50);
 
     return c.json({ workspaces: rows });
-  } catch {
+  } catch (err) {
+    logCostEvent({
+      event: "workspaces.list_failed",
+      organizationId: principal.organizationId,
+      origin: "request",
+      error: err instanceof Error ? err.message : String(err),
+    });
+
     return c.json({ workspaces: [] });
   }
 });
@@ -335,19 +447,23 @@ app.get("/api/workspaces/:id/diff", async (c) => {
   }
 
   const workspaceId = c.req.param("id");
-  const stub = c.env.WORKSPACE_DO.get(c.env.WORKSPACE_DO.idFromName(workspaceId));
+  const lookup = await verifyWorkspaceExistsForOrg(c.env, principal.organizationId, workspaceId);
 
-  const response = await stub.fetch("https://workspace.internal/diff", {
-    method: "GET",
-    headers: { "X-DevSpace-Org-Id": principal.organizationId },
+  if (lookup === "not_found") {
+    return c.json({ error: "Workspace not found." }, 404);
+  }
+
+  const stub = c.env.WORKSPACE_DO.getByName(buildWorkspaceDoName(principal.organizationId, workspaceId), {
+    locationHint: "enam",
   });
 
-  const text = await response.text();
+  const result = await stub.getDiff(principal.organizationId);
 
-  return new Response(text, {
-    status: response.status,
-    headers: { "Content-Type": "application/json" },
-  });
+  if (!result.ok) {
+    return c.json({ error: result.error }, result.status);
+  }
+
+  return c.json(result.diff);
 });
 
 app.get("/api/workspaces/:id/status", async (c) => {
@@ -358,19 +474,66 @@ app.get("/api/workspaces/:id/status", async (c) => {
   }
 
   const workspaceId = c.req.param("id");
-  const stub = c.env.WORKSPACE_DO.get(c.env.WORKSPACE_DO.idFromName(workspaceId));
+  const lookup = await verifyWorkspaceExistsForOrg(c.env, principal.organizationId, workspaceId);
 
-  const response = await stub.fetch("https://workspace.internal/status", {
-    method: "GET",
-    headers: { "X-DevSpace-Org-Id": principal.organizationId },
+  if (lookup === "not_found") {
+    return c.json({ error: "Workspace not found." }, 404);
+  }
+
+  const stub = c.env.WORKSPACE_DO.getByName(buildWorkspaceDoName(principal.organizationId, workspaceId), {
+    locationHint: "enam",
   });
 
-  const text = await response.text();
+  const result = await stub.getStatus(principal.organizationId);
 
-  return new Response(text, {
-    status: response.status,
-    headers: { "Content-Type": "application/json" },
+  if (!result.ok) {
+    return c.json({ error: result.error }, result.status);
+  }
+
+  return c.json({ metadata: result.metadata, diff: result.diff });
+});
+
+app.delete("/api/workspaces/:id", async (c) => {
+  const principal = await resolvePrincipal(c.req.raw, c.env);
+
+  if (!principal) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const workspaceId = c.req.param("id");
+  const lookup = await verifyWorkspaceExistsForOrg(c.env, principal.organizationId, workspaceId);
+
+  if (lookup === "not_found") {
+    return c.json({ error: "Workspace not found." }, 404);
+  }
+
+  const stub = c.env.WORKSPACE_DO.getByName(buildWorkspaceDoName(principal.organizationId, workspaceId), {
+    locationHint: "enam",
   });
+
+  const result = await stub.destroy(principal.organizationId);
+
+  if (!result.ok) {
+    return c.json({ error: result.error }, result.status);
+  }
+
+  try {
+    const db = createDb(c.env.DB);
+
+    await db
+      .update(workspace)
+      .set({ status: "expired", updatedAt: new Date() })
+      .where(and(eq(workspace.id, workspaceId), eq(workspace.organizationId, principal.organizationId)));
+  } catch (err) {
+    logCostEvent({
+      event: "workspace.destroy.d1_update_failed",
+      organizationId: principal.organizationId,
+      origin: "request",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return c.json({ deleted: result.deleted });
 });
 
 app.post("/webhooks/github", async (c) => {
@@ -412,8 +575,12 @@ app.post("/webhooks/github", async (c) => {
           updatedAt: new Date(),
         })
         .where(eq(verifyRun.githubRunId, String(run.id)));
-    } catch {
-      // Ignore if run wasn't tracked in D1.
+    } catch (err) {
+      logCostEvent({
+        event: "webhook.workflow_run.d1_update_failed",
+        origin: "request",
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -424,8 +591,12 @@ app.post("/webhooks/github", async (c) => {
       await db
         .delete(githubInstallation)
         .where(eq(githubInstallation.installationId, payload.installation.id));
-    } catch {
-      // Ignore if installation wasn't stored.
+    } catch (err) {
+      logCostEvent({
+        event: "webhook.installation.d1_delete_failed",
+        origin: "request",
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

@@ -1,9 +1,11 @@
-import { Link, createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { Github, TerminalSquare } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { authClient } from "@/lib/api";
+import { useDevToken } from "@/lib/dev-token";
 
 export const Route = createFileRoute("/login")({
   component: LoginRoute,
@@ -12,6 +14,18 @@ export const Route = createFileRoute("/login")({
 function LoginRoute() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [tokenDraft, setTokenDraft] = useState("");
+  const { setDevToken } = useDevToken();
+  const navigate = useNavigate();
+
+  const handleUseDevToken = (): void => {
+    if (tokenDraft.trim().length === 0) {
+      return;
+    }
+
+    setDevToken(tokenDraft.trim());
+    void navigate({ to: "/" });
+  };
 
   const handleGitHubSignIn = async (): Promise<void> => {
     setLoading(true);
@@ -24,10 +38,19 @@ function LoginRoute() {
         ? `${globalThis.location.origin}/consent${search}`
         : `${globalThis.location.origin}/`;
 
-      await authClient.signIn.social({
+      const result = await authClient.signIn.social({
         provider: "github",
         callbackURL,
       });
+
+      // Better Auth reports failures in the result instead of throwing.
+      if (result.error) {
+        setError(
+          result.error.message ??
+            "GitHub sign-in is unavailable. Check that the Worker has a GitHub OAuth client ID and secret.",
+        );
+        setLoading(false);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start GitHub sign-in.");
       setLoading(false);
@@ -67,11 +90,30 @@ function LoginRoute() {
             <Github />
             {loading ? "Redirecting to GitHub..." : "Continue with GitHub"}
           </Button>
-          <div className="text-center">
-            <Link to="/" className="text-xs text-muted-foreground hover:text-foreground">
-              Return to Overview
-            </Link>
-          </div>
+          {import.meta.env.DEV && (
+            <form
+              className="space-y-2 border-t border-border pt-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                handleUseDevToken();
+              }}
+            >
+              <p className="text-xs text-muted-foreground">
+                Local development: use the Worker's <code className="font-mono">DEVSPACE_DEV_TOKEN</code>.
+              </p>
+              <div className="flex gap-2">
+                <Input
+                  type="password"
+                  placeholder="Dev token"
+                  value={tokenDraft}
+                  onChange={(event) => setTokenDraft(event.target.value)}
+                />
+                <Button type="submit" variant="outline">
+                  Use token
+                </Button>
+              </div>
+            </form>
+          )}
         </CardContent>
       </Card>
     </div>

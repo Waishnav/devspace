@@ -32,6 +32,8 @@ export interface RepoSetupState {
   readonly agentsFiles: ReadonlyArray<string>;
 }
 
+export type WorkspaceLifecycleState = "hydrating" | "ready" | "expired";
+
 export interface WorkspaceMetadata {
   readonly workspaceId: string;
   readonly organizationId: string;
@@ -41,6 +43,9 @@ export interface WorkspaceMetadata {
   readonly baseSha: string;
   readonly branchName: string;
   readonly task?: string;
+  readonly status?: WorkspaceLifecycleState;
+  readonly operationId?: string;
+  readonly expiresAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly setupState: RepoSetupState;

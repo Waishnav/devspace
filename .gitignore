@@ -3,6 +3,8 @@ dist/
 releases/
 .devspace-dev/
 .env
+.env.local
+.dev.vars
 *.log
 
 .turbo/

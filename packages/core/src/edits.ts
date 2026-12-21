@@ -167,6 +167,79 @@ function countPatchLines(patch: string) {
   return { additions, deletions };
 }
 
+export interface DirtyFileSnapshot {
+  readonly path: string;
+  readonly existed: boolean;
+  readonly baseContent: string | null;
+  readonly currentContent: string | null;
+}
+
+export function computeDirtyWorkspaceDiff(params: {
+  readonly workspaceId: string;
+  readonly repo: string;
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly entries: ReadonlyArray<DirtyFileSnapshot>;
+}): WorkspaceDiffSummary {
+  const sorted = [...params.entries].sort((left, right) => left.path.localeCompare(right.path));
+  const changes: FileChange[] = [];
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+
+  for (const entry of sorted) {
+    const before = entry.existed ? (entry.baseContent ?? "") : undefined;
+    const after = entry.currentContent ?? undefined;
+
+    if (before === after) {
+      continue;
+    }
+
+    let kind: FileChangeKind = "modified";
+
+    if (before === undefined) {
+      kind = "added";
+    } else if (after === undefined) {
+      kind = "deleted";
+    }
+
+    const oldHeader = before === undefined ? "/dev/null" : `a/${entry.path}`;
+    const newHeader = after === undefined ? "/dev/null" : `b/${entry.path}`;
+
+    const patch = createTwoFilesPatch(oldHeader, newHeader, before ?? "", after ?? "", "", "", {
+      context: 3,
+    });
+
+    const counts = countPatchLines(patch);
+    totalAdditions += counts.additions;
+    totalDeletions += counts.deletions;
+
+    changes.push({
+      path: entry.path,
+      kind,
+      additions: counts.additions,
+      deletions: counts.deletions,
+      patch,
+    });
+  }
+
+  const patchBlocks: string[] = [];
+
+  for (const change of changes) {
+    patchBlocks.push(change.patch);
+  }
+
+  return {
+    workspaceId: params.workspaceId,
+    repo: params.repo,
+    baseRef: params.baseRef,
+    baseSha: params.baseSha,
+    totalAdditions,
+    totalDeletions,
+    files: changes,
+    unifiedDiff: patchBlocks.join("\n"),
+  };
+}
+
 export function computeWorkspaceDiff(params: {
   readonly workspaceId: string;
   readonly repo: string;

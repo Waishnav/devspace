@@ -1,62 +1,91 @@
 import {
   DEVSPACE_SETUP_SKILL_NAME,
+  MAX_WORKSPACES_PER_ORG,
+  VIRTUAL_SETUP_SKILL_PATH,
   parseRepoFullName,
   type AuthenticatedPrincipal,
-  type BashExecutionOutput,
-  type WorkspaceDiffSummary,
-  type WorkspaceMetadata,
 } from "@devspace/core";
 import { createDb, workspace } from "@devspace/db";
 import { createGitHubGateway } from "@devspace/github";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { eq } from "drizzle-orm";
+import { and, count, eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { WorkerEnv } from "./env.ts";
-import { VIRTUAL_SETUP_SKILL_PATH } from "./workspace-engine.ts";
+import { logCostEvent } from "./telemetry.ts";
+import { tryExecuteWorkerCommand } from "./worker-commands.ts";
+import type { WorkspaceDO } from "./workspace-do.ts";
+import {
+  buildWorkspaceDoName,
+  type OpenWorkspaceRpcResult,
+  type SerializedWorkspaceFile,
+} from "./workspace-rpc.ts";
 
-interface OpenDoResponse {
-  readonly resumed?: boolean;
-  readonly metadata?: WorkspaceMetadata;
-  readonly hydratedFileCount?: number;
-  readonly skippedFilesCount?: number;
-  readonly topLevel?: ReadonlyArray<string>;
-  readonly agentsContent?: string | null;
-  readonly error?: string;
+function getWorkspaceStub(
+  env: WorkerEnv,
+  organizationId: string,
+  workspaceId: string,
+): DurableObjectStub<WorkspaceDO> {
+  return env.WORKSPACE_DO.getByName(buildWorkspaceDoName(organizationId, workspaceId), {
+    locationHint: "enam",
+  });
 }
 
-interface ReadDoResponse {
-  readonly content?: string;
-  readonly error?: string;
+function getOrgWorkspaceQuota(env: WorkerEnv): number {
+  const parsed = Number(env.MAX_WORKSPACES_PER_ORG ?? "");
+
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return parsed;
+  }
+
+  return MAX_WORKSPACES_PER_ORG;
 }
 
-interface WriteDoResponse {
-  readonly path?: string;
-  readonly bytes?: number;
-  readonly error?: string;
+async function checkActiveWorkspaceQuota(env: WorkerEnv, organizationId: string): Promise<string | null> {
+  const limit = getOrgWorkspaceQuota(env);
+
+  try {
+    const db = createDb(env.DB);
+
+    const rows = await db
+      .select({ total: count() })
+      .from(workspace)
+      .where(and(eq(workspace.organizationId, organizationId), eq(workspace.status, "active")));
+
+    const active = rows[0]?.total ?? 0;
+
+    if (active >= limit) {
+      return `Active workspace limit reached (${active}/${limit} for this organization). Reuse an existing workspace_id or delete an old workspace.`;
+    }
+  } catch (err) {
+    logCostEvent({
+      event: "workspace.quota_check_skipped",
+      organizationId,
+      origin: "mcp",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return null;
 }
 
-interface EditDoResponse {
-  readonly path?: string;
-  readonly appliedCount?: number;
-  readonly error?: string;
+export type WaitUntilFn = (task: Promise<void>) => void;
+
+function runWaitUntil(waitUntil: WaitUntilFn | undefined, task: Promise<void>): void {
+  if (waitUntil) {
+    waitUntil(task);
+
+    return;
+  }
+
+  void task;
 }
 
-interface BashDoResponse extends Partial<BashExecutionOutput> {
-  readonly error?: string;
-}
-
-interface DiffDoResponse extends Partial<WorkspaceDiffSummary> {
-  readonly error?: string;
-}
-
-function getWorkspaceStub(env: WorkerEnv, workspaceId: string): DurableObjectStub {
-  const doId = env.WORKSPACE_DO.idFromName(workspaceId);
-
-  return env.WORKSPACE_DO.get(doId);
-}
-
-export function createDevSpaceMcpServer(env: WorkerEnv, principal: AuthenticatedPrincipal): McpServer {
+export function createDevSpaceMcpServer(
+  env: WorkerEnv,
+  principal: AuthenticatedPrincipal,
+  waitUntil?: WaitUntilFn,
+): McpServer {
   const server = new McpServer({
     name: "devspace",
     version: "2.0.0",
@@ -93,7 +122,7 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       const lines: string[] = [];
 
       for (const repo of exit.value) {
-        lines.push(`${repo.fullName} (${repo.defaultBranch}, ${repo.private ? "private" : "public"}) — ${repo.description}`);
+        lines.push(`${repo.fullName} (${repo.defaultBranch}, ${repo.private ? "private" : "public"}) - ${repo.description}`);
       }
 
       return {
@@ -122,6 +151,13 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       },
     },
     async ({ repo, ref, branch, workspace_id, task }) => {
+      if (env.DEVSPACE_KILL_SWITCH === "true") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "DevSpace workspace creation is temporarily disabled by circuit breaker." }],
+        };
+      }
+
       if (!principal.githubToken) {
         return {
           isError: true,
@@ -138,35 +174,73 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
         };
       }
 
-      const workspaceId = workspace_id ?? `ws_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
-      const stub = getWorkspaceStub(env, workspaceId);
+      if (!workspace_id) {
+        const quotaError = await checkActiveWorkspaceQuota(env, principal.organizationId);
 
-      const response = await stub.fetch("https://workspace.internal/open", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-DevSpace-Org-Id": principal.organizationId,
-        },
-        body: JSON.stringify({
+        if (quotaError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: quotaError }],
+          };
+        }
+      }
+
+      const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const workspaceId = workspace_id ?? `ws_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+      const stub = getWorkspaceStub(env, principal.organizationId, workspaceId);
+
+      let data: OpenWorkspaceRpcResult = await stub.open({
+        operationId,
+        workspaceId,
+        organizationId: principal.organizationId,
+        userId: principal.userId,
+        repo: parsedRepo.fullName,
+        ref,
+        branch,
+        task,
+        githubToken: principal.githubToken,
+        githubLogin: principal.githubLogin,
+      });
+
+      if (data.ok && data.needsApiHydration) {
+        const gateway = createGitHubGateway(principal.githubToken);
+        const snapshotExit = await Effect.runPromiseExit(gateway.hydrateRepo(parsedRepo.fullName, ref));
+
+        if (snapshotExit._tag === "Failure") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `open_workspace hydration failed: ${String(snapshotExit.cause)}` }],
+          };
+        }
+
+        const snapshot = snapshotExit.value;
+        const files: SerializedWorkspaceFile[] = [];
+
+        for (const [filePath, content] of snapshot.files.entries()) {
+          files.push({ path: filePath, content });
+        }
+
+        data = await stub.hydrateFromSnapshot({
+          operationId,
           workspaceId,
           organizationId: principal.organizationId,
           userId: principal.userId,
-          repo: parsedRepo.fullName,
-          ref,
+          repo: snapshot.repo,
+          baseRef: snapshot.baseRef,
+          baseSha: snapshot.baseSha,
           branch,
           task,
-          githubToken: principal.githubToken,
-          githubLogin: principal.githubLogin,
-        }),
-      });
+          skippedFilesCount: snapshot.skippedFilesCount,
+          files,
+        });
+      }
 
-      // SAFETY: WorkspaceDO /open returns OpenDoResponse JSON.
-      const data = (await response.json()) as OpenDoResponse;
+      if (!data.ok || data.needsApiHydration) {
+        const message = data.ok ? "Failed to hydrate workspace." : data.error;
 
-      if (!response.ok || !data.metadata) {
         return {
           isError: true,
-          content: [{ type: "text", text: `open_workspace failed: ${data.error ?? "unknown error"}` }],
+          content: [{ type: "text", text: `open_workspace failed: ${message}` }],
         };
       }
 
@@ -186,16 +260,22 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
             branchName: data.metadata.branchName,
             task: task ?? null,
             status: "active",
-            dirtyFilesCount: 0,
+            dirtyFilesCount: data.diff.files.length,
             createdAt: now,
             updatedAt: now,
           })
           .onConflictDoUpdate({
             target: workspace.id,
-            set: { updatedAt: now },
+            set: { updatedAt: now, status: "active" },
           });
-      } catch {
-        // Control-plane metadata write is best-effort if local D1 hasn't been migrated yet.
+      } catch (err) {
+        logCostEvent({
+          event: "workspace.open.d1_upsert_failed",
+          operationId,
+          organizationId: principal.organizationId,
+          origin: "mcp",
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
 
       const lines: string[] = [
@@ -204,7 +284,7 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
         `Environment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with \`devspace verify [target]\`).`,
       ];
 
-      if (data.topLevel && data.topLevel.length > 0) {
+      if (data.topLevel.length > 0) {
         lines.push(`Top-level entries: ${data.topLevel.join(", ")}`);
       }
 
@@ -212,7 +292,7 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
         lines.push(`CI Verification: configured (.github/workflows/devspace-verify.yml).`);
       } else {
         lines.push(
-          `CI Verification: NOT configured yet. Built-in skill \`${DEVSPACE_SETUP_SKILL_NAME}\` is available — read \`${VIRTUAL_SETUP_SKILL_PATH}\` if the user wants to configure fast CI verification for this repo.`,
+          `CI Verification: NOT configured yet. Built-in skill \`${DEVSPACE_SETUP_SKILL_NAME}\` is available. Read \`${VIRTUAL_SETUP_SKILL_PATH}\` if the user wants to configure fast CI verification for this repo.`,
         );
       }
 
@@ -239,24 +319,19 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       },
     },
     async ({ workspace_id, path, offset, limit }) => {
-      const stub = getWorkspaceStub(env, workspace_id);
+      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const response = await stub.fetch("https://workspace.internal/read", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-DevSpace-Org-Id": principal.organizationId,
-        },
-        body: JSON.stringify({ path, offset, limit }),
+      const data = await stub.readFile({
+        organizationId: principal.organizationId,
+        path,
+        offset,
+        limit,
       });
 
-      // SAFETY: WorkspaceDO /read returns ReadDoResponse JSON.
-      const data = (await response.json()) as ReadDoResponse;
-
-      if (!response.ok || data.content === undefined) {
+      if (!data.ok) {
         return {
           isError: true,
-          content: [{ type: "text", text: data.error ?? "Failed to read file." }],
+          content: [{ type: "text", text: data.error }],
         };
       }
 
@@ -276,29 +351,23 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       },
     },
     async ({ workspace_id, path, content }) => {
-      const stub = getWorkspaceStub(env, workspace_id);
+      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const response = await stub.fetch("https://workspace.internal/write", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-DevSpace-Org-Id": principal.organizationId,
-        },
-        body: JSON.stringify({ path, content }),
+      const data = await stub.writeFile({
+        organizationId: principal.organizationId,
+        path,
+        content,
       });
 
-      // SAFETY: WorkspaceDO /write returns WriteDoResponse JSON.
-      const data = (await response.json()) as WriteDoResponse;
-
-      if (!response.ok || !data.path) {
+      if (!data.ok) {
         return {
           isError: true,
-          content: [{ type: "text", text: data.error ?? "Failed to write file." }],
+          content: [{ type: "text", text: data.error }],
         };
       }
 
       return {
-        content: [{ type: "text", text: `Wrote ${data.bytes ?? 0} bytes to ${data.path}` }],
+        content: [{ type: "text", text: `Wrote ${data.bytes} bytes to ${data.path}` }],
       };
     },
   );
@@ -327,29 +396,23 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
         newText: item.new_text,
       }));
 
-      const stub = getWorkspaceStub(env, workspace_id);
+      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const response = await stub.fetch("https://workspace.internal/edit", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-DevSpace-Org-Id": principal.organizationId,
-        },
-        body: JSON.stringify({ path, edits: normalizedEdits }),
+      const data = await stub.editFile({
+        organizationId: principal.organizationId,
+        path,
+        edits: normalizedEdits,
       });
 
-      // SAFETY: WorkspaceDO /edit returns EditDoResponse JSON.
-      const data = (await response.json()) as EditDoResponse;
-
-      if (!response.ok || !data.path) {
+      if (!data.ok) {
         return {
           isError: true,
-          content: [{ type: "text", text: data.error ?? "Failed to edit file." }],
+          content: [{ type: "text", text: data.error }],
         };
       }
 
       return {
-        content: [{ type: "text", text: `Applied ${data.appliedCount ?? normalizedEdits.length} edit(s) to ${data.path}` }],
+        content: [{ type: "text", text: `Applied ${data.appliedCount} edit(s) to ${data.path}` }],
       };
     },
   );
@@ -366,46 +429,68 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       },
     },
     async ({ workspace_id, command }) => {
-      const stub = getWorkspaceStub(env, workspace_id);
+      const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const response = await stub.fetch("https://workspace.internal/bash", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-DevSpace-Org-Id": principal.organizationId,
-        },
-        body: JSON.stringify({
-          command,
-          githubToken: principal.githubToken,
-        }),
+      const workerOutput = await tryExecuteWorkerCommand({
+        env,
+        principal,
+        workspaceId: workspace_id,
+        stub,
+        command,
+        operationId,
       });
 
-      // SAFETY: WorkspaceDO /bash returns BashDoResponse JSON.
-      const data = (await response.json()) as BashDoResponse;
+      if (workerOutput) {
+        const chunks: string[] = [];
 
-      if (!response.ok) {
+        if (workerOutput.stdout.length > 0) {
+          chunks.push(workerOutput.stdout.trimEnd());
+        }
+
+        if (workerOutput.stderr.length > 0) {
+          chunks.push(workerOutput.stderr.trimEnd());
+        }
+
+        if (chunks.length === 0) {
+          chunks.push(`(exit code ${workerOutput.exitCode})`);
+        }
+
+        return {
+          isError: workerOutput.exitCode !== 0,
+          content: [{ type: "text", text: chunks.join("\n") }],
+        };
+      }
+
+      const data = await stub.execBash({
+        organizationId: principal.organizationId,
+        command,
+        githubToken: principal.githubToken,
+      });
+
+      if (!data.ok) {
         return {
           isError: true,
-          content: [{ type: "text", text: data.error ?? "Command failed." }],
+          content: [{ type: "text", text: data.error }],
         };
       }
 
       const chunks: string[] = [];
 
-      if (data.stdout && data.stdout.length > 0) {
+      if (data.stdout.length > 0) {
         chunks.push(data.stdout.trimEnd());
       }
 
-      if (data.stderr && data.stderr.length > 0) {
+      if (data.stderr.length > 0) {
         chunks.push(data.stderr.trimEnd());
       }
 
       if (chunks.length === 0) {
-        chunks.push(`(exit code ${data.exitCode ?? 0})`);
+        chunks.push(`(exit code ${data.exitCode})`);
       }
 
       return {
-        isError: (data.exitCode ?? 0) !== 0,
+        isError: data.exitCode !== 0,
         content: [{ type: "text", text: chunks.join("\n") }],
       };
     },
@@ -421,33 +506,38 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       },
     },
     async ({ workspace_id }) => {
-      const stub = getWorkspaceStub(env, workspace_id);
+      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+      const data = await stub.getDiff(principal.organizationId);
 
-      const response = await stub.fetch("https://workspace.internal/diff", {
-        method: "GET",
-        headers: { "X-DevSpace-Org-Id": principal.organizationId },
-      });
-
-      // SAFETY: WorkspaceDO /diff returns DiffDoResponse JSON.
-      const diff = (await response.json()) as DiffDoResponse;
-
-      if (!response.ok || !diff.files) {
+      if (!data.ok) {
         return {
           isError: true,
-          content: [{ type: "text", text: diff.error ?? "Failed to compute diff." }],
+          content: [{ type: "text", text: data.error }],
         };
       }
 
-      const db = createDb(env.DB);
+      const { diff } = data;
 
-      try {
-        await db
-          .update(workspace)
-          .set({ dirtyFilesCount: diff.files.length, updatedAt: new Date() })
-          .where(eq(workspace.id, workspace_id));
-      } catch {
-        // Best-effort metadata update.
-      }
+      runWaitUntil(
+        waitUntil,
+        (async () => {
+          try {
+            const db = createDb(env.DB);
+
+            await db
+              .update(workspace)
+              .set({ dirtyFilesCount: diff.files.length, updatedAt: new Date() })
+              .where(eq(workspace.id, workspace_id));
+          } catch (err) {
+            logCostEvent({
+              event: "workspace.show_changes.d1_update_failed",
+              organizationId: principal.organizationId,
+              origin: "mcp",
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })(),
+      );
 
       if (diff.files.length === 0) {
         return { content: [{ type: "text", text: "No changes in workspace." }] };
@@ -456,10 +546,10 @@ export function createDevSpaceMcpServer(env: WorkerEnv, principal: Authenticated
       const reviewUrl = `${env.APP_URL.replace(/\/$/, "")}/workspaces/${workspace_id}`;
 
       const header = [
-        `${diff.files.length} file(s) changed (+${diff.totalAdditions ?? 0} -${diff.totalDeletions ?? 0}) on ${diff.repo ?? ""}`,
+        `${diff.files.length} file(s) changed (+${diff.totalAdditions} -${diff.totalDeletions}) on ${diff.repo}`,
         `Review diff UI: ${reviewUrl}`,
         "",
-        diff.unifiedDiff ?? "",
+        diff.unifiedDiff,
       ].join("\n");
 
       return {

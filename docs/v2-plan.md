@@ -1,136 +1,333 @@
-# DevSpace v2 Architecture & Build Plan
+# DevSpace v2 architecture and build plan
 
-## 1. Thesis & Product Positioning
+## 1. Thesis and product positioning
 
-The remote dev environment and cloud coding-agent market (always-on sandboxes, proprietary cloud IDEs, bundled LLM subscriptions) is saturated and high-COGS. DevSpace v2 takes the opposite bet:
+Hosted coding agents and cloud IDEs usually boot an always-on Linux VM per task, duplicate CI inside it, and bundle a proprietary agent loop and LLM subscription. That drives high COGS and locks users into one model vendor.
 
-- **No proprietary agent loop or AI subscription:** Users connect the general-purpose AI they already pay for (**ChatGPT, Gemini, Claude, Grok Bot**) to DevSpace over remote **MCP**.
-- **No always-on containers:** Cheap inner-loop work (hydrating repos, reading, grepping, editing, diffing, `git`, `gh`) runs in an always-on **Edge Virtual Filesystem** (Cloudflare Durable Objects + SQLite via `@cloudflare/computer` / `@cloudflare/dofs` + `just-bash` Dynamic Worker isolates) at sub-100ms latency and near-zero idle cost.
-- **BYO Heavy Compute via GitHub CI:** Heavy verification (typecheck, lint, tests, build) runs on the user's or team's existing **GitHub Actions** compute rather than duplicating CI locally or renting cloud VMs.
-- **Built for the "first-shot right" trajectory:** Frontier models are rapidly reducing first-attempt static-check mistakes. DevSpace v2 optimizes unapologetically for a clean, batched **VFS → CI → PR** loop instead of over-engineering around multi-round local container thrashing.
+DevSpace v2 takes the opposite bet:
+
+- **Host stays orchestrator, zero bundled LLM:** Users connect the AI they already pay for (ChatGPT, Claude, Gemini, Grok) to DevSpace over remote MCP + OAuth 2.1.
+- **Cheap text I/O runs on Cloudflare's edge:** Reading, editing, grepping, diffing, `git`, and `gh` run in a SQLite-backed Virtual Filesystem inside a Cloudflare Durable Object (`@cloudflare/computer` + `just-bash` + `isomorphic-git`) at millisecond latency and near-zero idle cost.
+- **Heavy compute runs on the user's GitHub infrastructure in two modes:**
+  1. **GitHub Actions CI mode (`ci`, default):** Zero idle compute. `devspace verify` pushes dirty deltas to an ephemeral shadow branch, dispatches the repo's verification workflow (with named targets or an optional `--cmd` input), and returns distilled output.
+  2. **Pooled GitHub Codespaces mode (`codespace`, opt-in per repo):** One lazily started, pooled Codespace per `(user, repo)` connected back to Cloudflare over a hibernatable WebSocket. While it is running it owns the files and every tool call runs there on real bash and git; while it is stopped the Edge VFS serves reads, planning, and small edits. 5-minute idle auto-stop, and automatic deletion after 3 to 7 days of inactivity.
+- **Agent-authored onboarding:** Instead of brittle static YAML generators, a built-in virtual skill (`.devspace/skills/devspace-setup.md`) teaches the user's own AI to inspect the repo and open a PR adding `.github/workflows/devspace-verify.yml`, optional `.devcontainer/devspace/devcontainer.json`, and `AGENTS.md` guidance.
 - **Target ICP:** Individuals and engineering teams (not heavyweight enterprise SAML/SCIM).
+
+### Evidence from real usage (replay of 11 weeks of local agent sessions, Oct 3 to Dec 21, 2026)
+
+195k shell commands plus reads, edits, and searches across 2,039 agent threads were classified against the shim surface on `feat/v2`. These agents had an unrestricted local shell, so this is a baseline for unconstrained behavior, not a prediction of how agents behave once told the rules.
+
+- **Call mix:** 34% of workspace tool calls are served by the Edge VFS as built, 21% are cheap but outside it (unsupported `git`/`gh` forms, `node_modules`, files outside the repo), 7% are inline python/node snippets, 7% are one-shot verification, and 31% need a live Linux box or a browser.
+- **Cheap and heavy are interleaved, not phased:** the median gap between two machine-needing calls is 7 seconds, and a thread makes a median of 5 cheap calls (3.5% of its active time) before the first one. With a 5-minute idle stop the machine is on for about 100% of agent-active time.
+- **Idle time is where the saving is:** no agent run was in progress for 65% of the wall clock, and a pooled Codespace per repo would be on for 11 to 22% of it.
+- **CI cannot be the edit-run loop:** a median of 134 verification runs per active day, with a local median of 12 seconds each.
+
+These findings drive two choices below: the awake side owns the files (section 5), and CI mode is the gate before a PR, not the default loop.
 
 ---
 
-## 2. Monorepo & Technical Stack
+## 2. Monorepo and technical stack
 
-Promote `~/personal/devspace` from a single-package Node CLI (`v1.1.1`) to a lean **pnpm + Turborepo** monorepo modeled on `gitcms` (kept to ~6 packages so typecheck and test loops stay fast):
+Lean pnpm + Turborepo monorepo:
 
 ```text
 apps/
-  web/              # TanStack Start + Better Auth + Cloudflare Vite plugin
-                    # (GitHub sign-in, orgs/teams, repo settings, live diff viewer, usage)
-  mcp/              # Cloudflare Worker + Durable Objects (@cloudflare/computer VFS,
-                    # just-bash isolate, remote MCP server + OAuth 2.1 provider)
+  web/              # TanStack Start + Better Auth client + shadcn/ui on Cloudflare Workers
+                    # (GitHub sign-in, orgs/teams, repo compute mode, warm Codespace controls, diff viewer)
+  mcp/              # Cloudflare Worker (Hono) + Durable Objects (WorkspaceDO, RepoRunnerDO)
+                    # + remote Streamable HTTP MCP server + Better Auth OAuth 2.1 + GitHub webhooks
   cli/              # Existing v1.1.1 local daemon moved intact (untouched, optional local backend)
 packages/
-  core/             # Effect 4 service contracts (WorkspaceBackend, VerificationBackend),
-                    # apply-patch semantics, and MCP host tool-surface quirks (from v1)
-  auth/             # Better Auth + organization plugin + @better-auth/oauth-provider + RBAC
-  github/           # Effect-wrapped Octokit layer: VFS hydration, host-side git/gh RPCs,
-                    # shadow-ref push, Actions dispatch/polling, CI Log Distiller
-  ui/               # Shared @pierre/diffs review cards & MCP ext-app UI (extracted from v1)
+  core/             # Shared types, Effect 4 errors & ComputeBackend contract, applyEdits,
+                    # O(D) diffing, CI log distiller, cost-safety limits, devspace-setup skill
+  db/               # Drizzle ORM schema & D1 migrations (auth, orgs, OAuth, repos, workspaces, verify runs, runners)
+  auth/             # Better Auth + organization plugin + @better-auth/oauth-provider + Personal Org hook
+  github/           # Effect-wrapped Octokit gateway: repo hydration, host-RPC gh CLI,
+                    # shadow-ref push, Actions dispatch/polling, Codespaces REST lifecycle & user secrets
+  runner/           # (Phase 2) Outbound WebSocket daemon (`devspace-runner`): file ops and exec in pooled Codespaces
+  ui/               # (Later) Shared @pierre/diffs review cards & MCP ext-app UI extracted from v1
 ```
 
-### Key Technical Decisions
-- **Effect 4 in all new v2 packages:** Adopt `effect` (`4.x`) across `apps/web`, `apps/mcp`, `packages/core`, `packages/github`, and `packages/auth` for `Layer` dependency injection, `Schedule` retries, `Fiber` timeouts/cancellation, and typed errors. Drop `better-result` in new code; do **not** migrate the 23 legacy files in `apps/cli`.
-- **Reuse selectively from v1.1.1:** Extract `src/tool-surfaces/*` (ChatGPT/Claude/Codex/Gemini MCP quirks), `src/apply-patch.ts`, and `src/ui/review-diff.tsx` (`@pierre/diffs` cards). Leave the local Express daemon + subagent adapters in `apps/cli`.
-- **Linting & DB:** `oxlint` + Drizzle ORM (D1 for control-plane metadata; DO SQLite via `@cloudflare/dofs` for per-task VFS state).
+### Key technical decisions
+- **Effect 4 in v2 packages:** Use `effect` (`4.x`) for typed errors (`Data.TaggedError`) and the `ComputeBackend` service/Layer boundary in `packages/core`. Do not migrate legacy `apps/cli`.
+- **SQLite Durable Objects with typed RPC:** `WorkspaceDO` and `RepoRunnerDO` expose typed DO RPC methods (`compatibility_date >= 2024-04-03`) accessed via `getByName()` with `locationHint: "enam"`, tested in real `workerd` via `@cloudflare/vitest-plugin`.
+- **Linting and storage:** `oxlint` (including repo `anti-slop` rules), Drizzle ORM on D1 for control-plane state, DO SQLite via `@cloudflare/computer` (`@cloudflare/dofs`) for per-workspace VFS state.
 
 ---
 
-## 3. Individual & Team Multi-Tenancy Model
+## 3. Multi-tenancy, auth, and GitHub permissions
 
-Use **Better Auth `organization()`** + **`@better-auth/oauth-provider`** from Day 1 so individuals and teams share one schema with zero migration later.
+Better Auth `organization()` + `@better-auth/oauth-provider` power solo users and teams on one schema from day one:
 
-### Data & Ownership Model
-- **Personal Org by default:** Every user automatically gets a Personal Org on first GitHub login (no onboarding modal blocking solo users). Teams create a shared Org and invite members.
-- **Org-scoped resources:** `github_installations`, `repos`, `workspaces`, `verify_runs`, and billing all carry `organizationId`.
-- **3-Role RBAC (`packages/auth`):**
-  - `owner` / `admin`: install/remove GitHub App, enable/disable repos, manage seats/billing, set repo guardrails.
-  - `member`: open workspaces, edit in VFS, run `devspace verify`, and open PRs on repos they have GitHub access to.
-- **Per-Task Durable Object VFS (Cloud Git Worktrees):** Each task/branch gets its own isolated Durable Object keyed by `(organizationId, repoId, workspaceId)`. Multiple teammates (or multiple chat hosts) can work on the same repo concurrently without clobbering each other, while each workspace persists across turns/days until the PR merges or expires after 7–14 days idle.
+- **Personal Org by default:** First GitHub sign-in auto-creates a Personal Org (`user.create.after` hook in `packages/auth`). Teams create shared orgs and invite members.
+- **Org-scoped resources:** `github_installations`, `repos`, `workspaces`, `verify_runs`, and `repo_runners` carry `organizationId`.
+- **3-role RBAC:** `owner` and `admin` manage GitHub App installations, org settings, and repo guardrails; `member` opens workspaces, edits in VFS, runs verification/compute, and opens PRs on repos they can access on GitHub.
+- **Tenant-scoped DO routing:** `WorkspaceDO` is keyed by `${organizationId}:${workspaceId}` and enforces `organizationId` inside every RPC method.
 
-### GitHub Auth Split (Critical for Teams)
+### GitHub access: one GitHub App for sign-in and repository access
+
+Sign-in goes through a GitHub App, not a classic OAuth App. A classic OAuth token with the `repo` scope reaches every repository the user can access, with no per-repository choice; a GitHub App's user token (`ghu_*`) reaches only the repositories the app is installed on, and its permissions are fixed on the app instead of requested as scopes.
+
 | Concern | Credential | Reason |
 | :--- | :--- | :--- |
-| Repo discovery & Actions webhooks (`check_run`, `workflow_run`) | **Org's GitHub App installation** | Team admin installs the GitHub App once per GitHub org; teammates don't repeat setup. |
-| `git push`, `devspace verify`, `gh pr create` | **Member's GitHub App user-to-server token (`ghu_*`)** | Enforces GitHub's real per-user repo permissions, preserves real human commit/PR authorship, and respects CODEOWNERS & branch protection. |
+| Sign-in, `git push`, `devspace verify`, `gh`, Codespaces lifecycle | **Member's GitHub App user token** (`ghu_*`) | Enforces GitHub's real per-user permissions, human commit/PR authorship, CODEOWNERS, and per-user Codespace ownership, limited to installed repositories. |
+| Installation state, webhook verification | **The app's installation** | An owner or admin installs the app and picks repositories; DevSpace links the installation to the organization. |
 
-All GitHub tokens stay strictly on the Durable Object host and are **never** injected into the `just-bash` isolate environment.
+- **Sign-in and repository access are separate steps.** Authorizing the app only proves identity; repositories are granted when the app is installed, where the user picks all or selected repositories.
+- **Repository listing goes through installations.** `/user/repos` returns every public repository for an app user token, so `list_repos` and the dashboard list the user's installations instead.
+- **App permissions:** Contents, Pull requests, Issues, Actions, Workflows (read and write); Metadata, Checks, Commit statuses (read); Codespaces and Codespaces lifecycle admin (read and write) for Phase 2; Email addresses (read).
+- **MCP hosts authenticate with OAuth 2.1** against the same Better Auth server: dynamic client registration, the MCP URL as the OAuth `resource`, and signed JWT access tokens that the Worker verifies against its own keys.
+- All GitHub tokens stay on the Worker/DO host and are never injected into `just-bash` `env`.
 
 ---
 
-## 4. MCP Tool Surface (5 Tools)
+## 4. MCP tool surface and Edge VFS runtime
 
-Keep the remote MCP surface minimal and native to general-purpose hosts (`https://mcp.devspace.run/mcp`):
+DevSpace keeps the remote MCP surface fixed at 7 tools (`https://mcp.devspace.run/mcp`), independent of which compute mode is enabled:
 
-| Tool | Inputs | Runs On | Role |
+| Tool | Inputs | Runs on | Role |
 | :--- | :--- | :--- | :--- |
-| **`open_workspace`** | `repo` (`"owner/repo"`), `ref?`, `workspace_id?`, `task?` | Edge DO VFS | Hydrates a fresh per-task VFS from `ref` (~1.5s) or resumes an existing one. Returns `workspace_id`, repo map, loaded `AGENTS.md`, CI status, and environment guidance. |
-| **`read`** | `workspace_id`, `path`, `offset?`, `limit?` | Edge DO VFS | Instant file read (~20ms). |
-| **`edit` / `write`** | `workspace_id`, `path`, `edits` / `content` | Edge DO VFS | Exact-match multi-block edit / write (~20ms). |
-| **`bash`** | `workspace_id`, `command` | Dynamic Worker (`just-bash`) | Executes Unix text tools, `git`, `gh`, and `devspace` against the DO VFS. |
-| **`show_changes`** | `workspace_id` | Edge DO VFS | Renders the `@pierre/diffs` review card against the base commit. |
+| **`list_repos`** | `limit?` | Worker + GitHub API | Lists accessible GitHub repos for `open_workspace`. |
+| **`open_workspace`** | `repo`, `ref?`, `branch?`, `workspace_id?`, `task?` | Worker + `WorkspaceDO` | Hydrates a fresh per-task VFS (`depth: 1` clone, or Worker-side API snapshot fallback) or resumes an existing workspace. Returns `workspace_id`, top-level map, `AGENTS.md`, CI/compute state, and setup skill hint. |
+| **`read`** | `workspace_id`, `path`, `offset?`, `limit?` | `WorkspaceDO`, or the Codespace while it is awake | Line-numbered file read (~20ms); also serves virtual `.devspace/skills/devspace-setup.md`. |
+| **`write`** | `workspace_id`, `path`, `content` | `WorkspaceDO`, or the Codespace while it is awake | Create or overwrite a file (1 MiB ceiling). |
+| **`edit`** | `workspace_id`, `path`, `edits` | `WorkspaceDO`, or the Codespace while it is awake | Exact, unique, non-overlapping multi-block text edit. |
+| **`bash`** | `workspace_id`, `command` | `WorkspaceDO` / Worker / the Codespace while it is awake | On the edge: fast text tools, `git`, `gh`, and `devspace`; a command that needs a machine redirects (`ci` mode) or wakes the pooled Codespace (`codespace` mode). While the Codespace is awake the whole command runs there. |
+| **`show_changes`** | `workspace_id` | `WorkspaceDO`, or the Codespace while it is awake | Computes `O(D)` unified diff against base commit from copy-on-write baselines. |
+
+### Edge VFS invariants (already implemented)
+- **Zero phantom DO allocation:** `WorkspaceDO` initializes `@cloudflare/computer` lazily and probes `sqlite_master` read-only on lookups so 404s write zero SQLite rows.
+- **Copy-on-write `O(D)` baselines:** `devspace_dirty_baselines` captures pre-mutation content only on first touch (zero mirrored base-file table on open, auto-pruned when a file reverts).
+- **Native grep and zero read-only writes:** `rg` delegates to `computer.fs.grep` (supporting `-g`/`--glob`, `-t`/`--type`, `--files`, `-i`, `-l`, `-F`), and read-only `bash` calls skip `devspace_meta` writes.
+- **Zero GitHub polling in DOs:** Standalone `devspace verify`, `devspace verify --resume`, `devspace status`, and `gh` execute in the stateless Worker after a ~5ms DO RPC.
+- **Preview-gated TTL alarms:** Idle workspace cleanup alarms (`deleteAlarm()` then `deleteAll()`) only schedule when `AUTONOMOUS_JOBS_ENABLED === "true"` (disabled in local and `preview` Wrangler envs, enabled in `production`).
 
 ---
 
-## 5. Edge VFS CLI Spec (Inside `just-bash`)
+## 5. Heavy compute: two modes, routed by DevSpace
 
-Grounded in actual coding-agent shell trace distributions:
+DevSpace owns routing behind a single `ComputeBackend` Effect service in `packages/core`. The model never picks a mode or a machine lifecycle: it runs commands and gets actionable output. The user picks one setting per repo.
 
-1. **Native Unix Text & Script Tools (Zero Container):**
-   - Core `just-bash` utilities plus explicit support for **`rg`**, **`nl`**, `grep`, `sed`, `head`, `tail`, `cat`, `ls`, `cut`, `wc`, `sort`.
-   - Lightweight **`node`** / JS script execution via `@cloudflare/computer` **Codemode** so multi-file text transforms don't need a container or Python binary.
-2. **`git` (over `@cloudflare/computer` `isomorphic-git`):**
-   - `status`, `diff`, `log`, `grep`, `show`, `checkout`, `switch`, `branch`, `add`, `commit`, `restore`, `fetch`, `push`, `rev-parse`, `merge-base`.
-   - **Important:** Because VFS hydration is shallow/fast, proxy `git show <older-ref>` and deep `git log` / `merge-base` lookups to the GitHub API when objects aren't present locally.
-3. **`gh` (Host-RPC Octokit Shim — Scoped to High-Frequency Commands):**
-   - **PRs:** `gh pr view`, `gh pr list`, `gh pr checks`, `gh pr comment`, `gh pr create`, `gh pr edit`, `gh pr merge`, `gh pr diff`
-   - **CI / Actions:** `gh run view [--log-failed]` *(piped through CI Log Distiller)*, `gh run list`, `gh run watch` *(20s bounded)*, `gh workflow run`
-   - **Repo / Issues / Read API:** `gh repo view`, `gh issue list`, `gh issue view`, `gh search code`, `gh api` (read-only by default)
-4. **`devspace` (Compute & Verification Orchestrator):**
-   - **`devspace verify [target] [--wait 20]` / `devspace verify --resume <run_id>`:** Snapshots dirty VFS changes onto ephemeral shadow ref `devspace/<workspace_id>` (keeping the user's real branch clean), dispatches the repo's fast CI workflow (or triggers existing push CI), waits up to 20s (safe for ChatGPT/Gemini tool timeouts), and returns either a **~30-line distilled pass/fail error summary** or `status: running (run_id)`.
-   - **`devspace status`:** Prints repo, base ref, dirty file count, CI setup state, and available verify targets.
-5. **Heavy-Binary Redirector Shims (`pnpm`, `npm`, `bun`, `yarn`, `npx`, `tsc`, `vitest`, `playwright`, `cargo`, `pytest`, `python3`):**
-   - Return exit code `127` with a single-line actionable redirect instead of a raw `command not found` (preventing multi-turn `PATH` probing):
-     ```text
-     Edge VFS has no local node_modules or native runtime.
-     Verify in CI with: devspace verify [target]
-     For multi-file edits, use the edit tool or node.
-     ```
+```text
+MCP tool call (read / write / edit / bash)
+  ├── Codespace awake for this (user, repo)     -> RepoRunnerDO -> devspace-runner (real fs, bash, git)
+  └── Codespace stopped or not enabled          -> Edge VFS
+        ├── Fast text / git / nl / rg / sed / jq  -> WorkspaceDO (just-bash, ~10ms, $0 compute)
+        ├── Standalone gh / devspace status       -> Stateless Worker (Octokit / DO RPC)
+        ├── Standalone devspace verify [...]      -> Mode 1: GitHub Actions CI
+        └── Command that needs a machine          ->
+              ├── repo.computeMode === "ci"         -> Exit 127, names `devspace verify [target|--cmd ...]`
+              └── repo.computeMode === "codespace"  -> Wake Codespace, hand off, run there
+```
+
+### Mode 1: GitHub Actions CI (`mode: "ci"`, default)
+
+On-demand, one-shot verification on the user's or team's existing GitHub Actions runners. Zero idle compute cost and clean compliance with GitHub Actions terms (strictly testing the repository's own code and exiting immediately).
+
+1. **Dispatch and matching mechanics:**
+   - Worker calls `WorkspaceDO.getVerifyPayload(orgId)` (~5ms, returns metadata + only the `D` dirty files, capped at 100 files).
+   - Worker creates blobs, tree, and commit via GitHub Git Data API and force-updates ephemeral shadow branch `refs/heads/devspace/<workspace_id>`.
+   - If `.github/workflows/devspace-verify.yml` exists on the repo's default branch:
+     - Dispatch via `workflow_dispatch` directly on `ref: "devspace/<workspace_id>"` (so GitHub sets `head_branch = shadowRef` and `head_sha = commitSha`, fixing run-matching misses without needing an `on: push` trigger that double-fires CI).
+     - Pass inputs `{ target }` and, when `--cmd "<command>"` is requested and the workflow declares a `command` input, `{ command }`.
+   - If `devspace-verify.yml` does not exist yet:
+     - Rely on existing `on: push` workflows matching `commitSha`, or return `status: no_ci` pointing to `devspace-setup`.
+2. **Bounded wait and log output:**
+   - Poll in the stateless Worker for up to 25 seconds (safe for MCP host timeouts). If still running, return `run_id` for `devspace verify --resume <run_id>`.
+   - Persist every run in D1 `verify_run` (updated by `/webhooks/github` `workflow_run` events and used to enforce daily org quotas).
+   - On failure, distill failed job logs to ~30 lines (2 MiB download cap).
+   - When `--cmd` was passed and the run **passes**, also return the last ~30 lines of the verify step's output so the agent can inspect test summaries or reproduction stdout.
+3. **Locked-down workflow policy (authored by `devspace-setup`):**
+   - `on: workflow_dispatch` only (no duplicate `push` trigger on `devspace/*`), with inputs `target` (default `"all"`) and optional `command` (default `""`).
+   - `permissions: contents: read` and zero secrets attached to the verify job.
+   - `timeout-minutes: 5` and `concurrency: { group: devspace-${{ github.ref }}, cancel-in-progress: true }`.
+   - `CI: true`, command passed via `env: DEVSPACE_CMD: ${{ inputs.command }}`, executed as `bash -lc "$DEVSPACE_CMD" < /dev/null`.
+4. **Shadow-branch cleanup:**
+   - Delete `refs/heads/devspace/<workspace_id>` when a workspace is explicitly destroyed (`DELETE /api/workspaces/:id`) or expires in `alarm()` (best-effort; never blocks DO storage wipe).
+
+### Mode 2: Pooled GitHub Codespaces (`mode: "codespace"`, opt-in per repo)
+
+Warm Linux for iterating: tests, scripts, codegen (Drizzle, Prisma, TanStack Router), debugging, and `node_modules` inspection.
+
+#### Pooling and billing model: 1 pooled Codespace per `(user, repo)`
+- **Why per-user (not shared org):** GitHub owns and bills every Codespace under one GitHub user with that user's repo permissions and `GITHUB_TOKEN`. Sharing one Codespace across teammates would break tenant isolation.
+- **Why pooled per repo (not per task):**
+  - Fresh per-task Codespaces pay 1 to 4 minutes of cold checkout + dependency install per task and accumulate stopped disks that burn GitHub's storage quota ($0.07/GB-month even when stopped; 15 GB-months free on GitHub Free, 20 on Pro).
+  - One pooled Codespace per `(user, repo)` keeps `node_modules`, `.turbo`, Cargo target, and package caches warm on disk: warm resume takes 10 to 30 seconds, and compute stops billing the moment the Codespace stops (120 core-hours = 60 hrs/mo free on 2-core; $0.18/hr after).
+  - A thread waits on the user about 3.5x longer than it runs; pooling lets other threads on the same repo use the box during that wait.
+  - Auto-deleting stopped Codespaces after 3 to 7 days (`retention_period_minutes`) drops storage back to $0 once a user moves on from a repo.
+
+#### Ownership: the awake side owns the files
+Machine-needing calls arrive a median of 7 seconds apart (section 1, evidence), so syncing around every command would run constantly. Ownership alternates instead, with two handoffs per wake cycle:
+
+- **Codespace running:** it is authoritative. Every tool call for the workspace (`read`, `write`, `edit`, `bash`) runs in its worktree through `devspace-runner`, on real bash and real git. No per-command sync, and no `git`/`gh` shim gaps.
+- **Codespace stopped:** the Edge VFS is authoritative. It serves reads, search, planning, small edits, `gh`, and `devspace verify` at no compute cost.
+- **Handoff on wake (edge -> Codespace):** `RepoRunnerDO` sends `baseSha` plus the workspace's dirty files (`O(D)`, same payload as `getVerifyPayload`). The runner creates or updates the worktree and applies them.
+- **Handoff before stop (Codespace -> edge):** the runner returns the files changed since wake (tracked and untracked, excluding ignored paths). They are applied to `WorkspaceDO` under the existing ceilings, and only then does DevSpace stop the Codespace.
+- **Ownership marker:** `WorkspaceDO` stores `owner: "edge" | "codespace"` and `syncedAt`. If the Codespace stopped without a sync-back (GitHub's backstop timer, a crash, a sync-back over the ceilings), the workspace is marked `needs_wake`: the next tool call wakes the Codespace instead of serving stale edge files.
+
+#### Runtime architecture (`RepoRunnerDO` + `devspace-runner`)
+GitHub Codespaces has REST APIs for `create`, `list`, `start`, `stop`, and `delete`, but no REST `exec` endpoint. Execution therefore uses a lightweight outbound WebSocket daemon:
+
+1. **`devspace-runner` (`packages/runner`):**
+   - Started automatically via `postStartCommand` in `.devcontainer/devspace/devcontainer.json` (authored by `devspace-setup`, or bootstrapped with a default devcontainer config).
+   - Reads `DEVSPACE_RUNNER_TOKEN` (provisioned once via GitHub Codespaces User Secrets API: `GET /user/codespaces/secrets/public-key` + `PUT /user/codespaces/secrets/DEVSPACE_RUNNER_TOKEN`) plus GitHub's built-in `CODESPACE_NAME` and `GITHUB_REPOSITORY` env vars.
+   - Dials **outbound** to `wss://mcp.devspace.run/api/runner/ws`, authenticating with `DEVSPACE_RUNNER_TOKEN` + `CODESPACE_NAME`.
+   - Maintains isolated per-workspace Git worktrees inside the single Codespace (`.devspace/worktrees/<workspace_id>`, max 10, LRU pruned after sync-back) sharing the global pnpm/cargo/uv store. Real sessions reached 8 concurrent worktrees on one repo.
+   - Serves file operations (`read`, `write`, `edit`, `list`, `grep`) and `exec` against the workspace's worktree, with `CI=true` and process-group kill on timeout or cancel.
+2. **`RepoRunnerDO` (`apps/mcp/src/repo-runner-do.ts`):**
+   - Keyed by `${organizationId}:${userId}:${repoFullName}` (strictly 1 DO and at most 1 Codespace per `(user, repo)`).
+   - Uses Cloudflare's **WebSocket Hibernation API** (`this.ctx.acceptWebSocket(server)` + `ws.serializeAttachment(...)`) so an idle connected Codespace incurs **$0 DO duration**.
+   - Exposes typed RPC methods: `ensureWarm(input)`, `handoffIn(input)`, `exec(input)`, `pollExec(execId)`, `fileOp(input)`, `handoffOut(workspaceId)`, `getRunnerStatus()`, `stopNow()`, `rebuild()`, `destroyCodespace()`.
+   - Enforces a single-flight `startingPromise` lock so concurrent calls never create duplicate Codespaces, and checks `GET /repos/{owner}/{repo}/codespaces` before creating a new one.
+   - Returns `{ status: "running", execId }` when cold start + command exceeds the ~20-second MCP wait window, so the agent resumes with `devspace exec --resume <execId>`.
+3. **Budgets (sized from observed usage):**
+   - Command hard limit: 10 minutes, resumable through `execId`. 3.3% of real machine commands ran past 120 seconds, so a 120-second kill would break ordinary builds and test runs.
+   - Daily machine-hours cap per repo, set by the user (default 8 hours). This is the spend guard; an exec count is not, because 34% of real session-hours exceeded 50 machine commands.
+   - Abuse backstop: 600 execs/hour per user (observed peak 532).
+4. **Idle shutdown (DevSpace stops the box, GitHub is the backstop):**
+   - `RepoRunnerDO` schedules a single bounded `alarm()` (gated behind `AUTONOMOUS_JOBS_ENABLED === "true"`) for `lastActivityAt + idleTimeoutMs` (default 5 minutes). When it fires it runs `handoffOut` for every owned workspace, then calls `POST /user/codespaces/{name}/stop`, closes the WebSocket, updates D1 state to `stopped`, and does not reschedule.
+   - The Codespace is created with `idle_timeout_minutes: 15` so GitHub's own timer only fires if DevSpace's stop failed, and `retention_period_minutes: 10080` (7 days, configurable 1 to 14 days).
+   - 59% of the user's follow-up prompts arrive within 5 minutes of the agent finishing, so a 5-minute idle stop keeps the box warm through normal back-and-forth.
+
+#### User visibility and controls (`apps/web`)
+Users never configure worktree pooling or WebSocket plumbing. Because Codespaces spend the user's own GitHub quota, `apps/web` makes compute state and billing controls explicit on the **Repositories** view:
+
+- **Per-repo compute mode toggle:** `GitHub Actions CI` (default) vs `GitHub Codespaces`.
+- **Warm Codespace card (when `codespace` mode is enabled):**
+  - Live status: `Not created`, `Stopped (warm disk)`, `Starting...`, or `Running (auto-stops in Xm)`.
+  - Machine & policy summary: e.g. `2-core ($0.18/hr) · 5m idle stop · 7d auto-delete · 8h/day cap`, plus hours used today and a direct link to the Codespace on GitHub.
+  - Clear outcome buttons: **`Warm up` / `Start`**, **`Stop`** (cuts compute to $0 immediately, keeps warm disk), **`Rebuild`** (deletes and recreates clean if deps or disk drift), and **`Delete`** (cuts storage to $0 immediately).
+  - Tucked-away repo settings: machine size (`basicLinux32gb` 2-core default vs 4-core/8-core), idle auto-stop minutes (default `5`), stopped retention days (default `7`), and daily hours cap (default `8`).
+
+#### Who decides what
+- **The user decides policy:** whether a repo may use a Codespace, and its caps. Enabling it bills their GitHub account and needs an extra scope, so it is never an MCP tool. An agent that hits a wall in `ci` mode gets an error naming what is missing and a link the user can open to enable Codespace mode.
+- **DevSpace decides routing:** inside what the user allowed, waking and stopping are automatic and need no per-wake approval.
+- **The agent decides nothing about modes** through PR 10. PR 11 experiments with telling it what the workspace can do (section 7).
 
 ---
 
-## 6. Agent-Authored Repo Onboarding (`devspace-setup` Skill)
+## 6. Durable Objects cost-safety contract
 
-DevSpace does **not** use brittle static YAML generators to guess a repo's build/test commands.
+Both `WorkspaceDO` and `RepoRunnerDO` follow the repo's DO cost-safety invariants:
 
-- When `open_workspace` opens a repo that doesn't yet have a fast DevSpace verification workflow or repo guidance, DevSpace automatically surfaces a built-in **`devspace-setup` skill**.
-- The user simply asks their agent to set up the repo for DevSpace. The agent inspects the repo's real package manager, caching, monorepo layout, and existing CI, then opens a PR that:
-  1. Adds a fast, cached `.github/workflows/devspace-verify.yml` (`on: workflow_dispatch` with `ref` + `target` inputs) that runs targeted static checks/tests quickly on CI.
-  2. Updates or adds `AGENTS.md` guidance instructing future agents to batch edits in the VFS and verify via `devspace verify` on CI.
-- Once one teammate merges that PR, every member of the org immediately benefits.
+- **Finite bounds per external trigger:**
+  - `WorkspaceDO`: max 1,200 files / 25 MiB API hydration, 64 MiB SQLite DB ceiling, 1 MiB max file size, 200 dirty files, 100 files pushed per verify, zero full-tree scans on `rg`/`diff`/`status`, zero GitHub polling inside the DO.
+  - `RepoRunnerDO`: max 1 Codespace per `(user, repo)`, max 1 active WebSocket per runner, 10-minute command limit, 20 MiB per handoff in either direction, user-set daily machine-hours cap per repo, 600 execs/hour abuse backstop.
+- **Zero-cost idle state:** `WorkspaceDO` stays asleep between requests; `RepoRunnerDO` uses WebSocket Hibernation (`acceptWebSocket`) while connected and stops the Codespace via alarm after 5 minutes idle.
+- **No speculative or perpetual alarms:** Alarms exist only for concrete idle deadlines (`expiresAt` or `idleStopAt`), terminate without rescheduling once expired/stopped, and are disabled by default outside production (`AUTONOMOUS_JOBS_ENABLED !== "true"`).
+- **Runtime kill switches:** `DEVSPACE_KILL_SWITCH`, `DEVSPACE_VERIFY_ENABLED`, and `CODESPACES_ENABLED` stop runaway work without a redeploy.
+- **Amplification observability:** Every open, diff, verify, runner start, handoff, exec, and alarm emits structured JSON telemetry (`operationId`, `objectId`, `organizationId`, `origin`, `rowsRead`, `databaseSize`, `elapsedMs`, `terminalReason`).
 
 ---
 
-## 7. v2-Alpha Build Milestones
+## 7. Implementation plan: QA tooling, 10 stacked PRs, and 1 experiment
 
-1. **Milestone 1 — Monorepo & Auth Spine:**
-   - Convert `~/personal/devspace` to pnpm + Turborepo; move v1.1.1 cleanly into `apps/cli`.
-   - Stand up `packages/auth` (Better Auth + `organization` + `@better-auth/oauth-provider` + Personal Org hook) and `apps/web` (TanStack Start on Cloudflare Workers + GitHub App installation flow).
-2. **Milestone 2 — Edge VFS + Remote MCP (`apps/mcp` + `packages/core`):**
-   - Implement Durable Object workspace backed by `@cloudflare/computer` (`@cloudflare/dofs` + `just-bash` + `isomorphic-git`).
-   - Expose the 5 MCP tools (`open_workspace`, `read`, `edit`/`write`, `bash`, `show_changes`) with `rg`/`nl`/`node`, virtual `git`, and heavy-binary redirect shims.
-3. **Milestone 3 — GitHub CI Verification Loop (`packages/github`):**
-   - Implement host-RPC `gh` CLI (11 core subcommands) + `devspace verify` (shadow-ref push, workflow dispatch / push-CI fallback, 20s bounded polling, GitHub Actions webhooks).
-   - Build the **CI Log Distiller** (extracts failing step + exact compiler/linter/test errors in ~30 lines).
-   - Ship the built-in **`devspace-setup` skill**.
-4. **Milestone 4 — Review UI & Team Polish (`packages/ui` + `apps/web`):**
-   - Wire `@pierre/diffs` review cards into `show_changes` (MCP ext-apps) and the `apps/web` org workspace dashboard.
-   - Dogfood end-to-end from ChatGPT, Gemini, and Grok Bot on `devspace` and `gitcms`.
+The stack sits on `feat/v2`. Before it starts, the uncommitted cost-safety refactor in the working tree lands as its own commit (`apps/mcp/.dev.vars` stays untracked).
 
-### Explicitly Deferred to v2.1+ (Not in v2-Alpha)
-- **Lazy GitHub Codespaces Backend (`devspace cs exec`):** Outbound WebSocket `devspace-runner` + 1 pooled Codespace per repo + 5-min idle auto-stop (plugs cleanly into `packages/core` Effect `Layer`s once VFS + CI is validated).
-- **`gh stack` support** for stacked PRs.
-- **Remote browser / `agent-browser` runner** for interactive UI screenshot verification.
+| # | PR | Phase | Rough size |
+| :--- | :--- | :--- | :--- |
+| 0 | `chore: QA tooling` | 0 | ~600 lines |
+| 1 | `fix: edge shell correctness` | 1 | ~250 lines |
+| 2 | `feat: routing telemetry` | 1 | ~200 |
+| 3 | `feat(ci): harden verify` | 1 | ~600 |
+| 4 | `feat: repo compute settings` | 1 | ~500 |
+| 5 | `feat(web): dashboard catch-up and compute mode toggle` | 1 | ~450 |
+| 6 | `feat(github): codespaces client` | 2 | ~600 |
+| 7 | `feat(runner): devspace-runner` | 2 | ~900 |
+| 8 | `feat(mcp): RepoRunnerDO` | 2 | ~800 |
+| 9 | `feat(mcp): routing and ownership handoff` | 2 | ~700 |
+| 10 | `feat(web): codespace card` | 2 | ~400 |
+| 11 | `experiment: agent-facing contract` (draft) | 3 | ~250 |
+
+Through PR 10 the agent sees the same 7 tools and DevSpace routes everything itself.
+
+### Phase 0: QA tooling (PR 0)
+
+Without this, every later PR is verified by ad hoc scripts. Modelled on the GitCMS repo's `gitcms-qa` setup:
+
+- A `devspace-qa` skill stating the invariants: test inside the feature worktree, use the exact local origin, use synthetic sessions, and only mutate the fixture repository.
+- `pnpm dev:seed`: gives a worktree its own local Cloudflare state copied from the primary checkout, its own `.dev.vars` with local URLs, and a unique QA bootstrap secret.
+- `pnpm qa:browser`: a synthetic signed-in session for `agent-browser`, through a bootstrap endpoint that only answers local requests carrying the QA secret.
+- `pnpm qa:mcp`: a scripted MCP client that runs the OAuth flow and calls tools, standing in for a real host.
+- A fixture-repository allowlist (`DEVSPACE_QA_REPOSITORY=Waishnav/devspace-test-env`) so QA never pushes to a real repository.
+- A check that the QA bootstrap cannot ship in a production build.
+
+### Phase 1: CI mode and the dashboard (PRs 1 to 5)
+
+1. **`fix: edge shell correctness`**
+   - Custom `rg` in [workspace-do.ts](/home/waishnav/personal/devspace/apps/mcp/src/workspace-do.ts) drops unknown flags but keeps their values as positionals, so `rg -C 3 foo src` searches for "3". Implement `-A/-B/-C/-o/-v/-c/-w/-e/-m` or reject them with exit 2; never guess.
+   - Unsupported `git` and `gh` forms fail loudly and name the working alternative (for example `git show ref:path` -> `gh api` contents, or the `read` tool).
+   - Remove the unused classic `repo`/`workflow` scope request from `packages/auth`.
+   - Restrict CORS to `APP_URL` instead of reflecting any origin with credentials.
+   - `open_workspace` refuses a repository the app is not installed on, naming the install link, instead of cloning a public repository it cannot push to.
+2. **`feat: routing telemetry`**
+   - Extend [telemetry.ts](/home/waishnav/personal/devspace/apps/mcp/src/telemetry.ts) with: redirect hits by binary, unsupported `git`/`gh` hits by subcommand, verify runs per workspace, and whether a workspace ended in a PR.
+   - Per workspace, record the three baseline metrics from section 1: cheap calls before the first machine command, share of active time before it, and machine-on share of active time.
+3. **`feat(ci): harden verify`**
+   - Fix `verifyShadowRef` in [client.ts](/home/waishnav/personal/devspace/packages/github/src/client.ts): dispatch `workflow_dispatch` on `ref: input.shadowRef`, forward `inputs.command` when provided, and match the dispatched run accurately.
+   - `devspace verify --cmd "<command>"` in [worker-commands.ts](/home/waishnav/personal/devspace/apps/mcp/src/worker-commands.ts), gated on `setupState.supportsVerifyCommand` and the repo's `allowVerifyCommand`; `fetchStepOutputOnPass` returns the last ~30 lines when a `--cmd` run passes.
+   - `deleteShadowRef` on workspace destroy and expiry (best-effort).
+   - Locked-down workflow template in [devspace-setup.ts](/home/waishnav/personal/devspace/packages/core/src/skills/devspace-setup.ts); `RepoSetupState` gains `supportsVerifyCommand` and `hasDevspaceDevcontainer`.
+4. **`feat: repo compute settings`**
+   - Migration `0002_compute_modes.sql` extending `repo`: `compute_mode` (`'ci' | 'codespace'`, default `'ci'`), `allow_verify_command`, `supports_verify_command`, `codespace_machine`, `codespace_idle_minutes`, `codespace_retention_days`, `codespace_daily_hours_cap`.
+   - `repo_runner` table for status on list views without waking DOs: `id`, `organization_id`, `user_id`, `repo_full_name`, `codespace_name`, `machine`, `state`, `github_url`, `last_active_at`, `seconds_used_today`, `created_at`, `updated_at`.
+   - Better Auth 1.7.5 Drizzle schema drift in its own migration.
+   - `ComputeMode`, `RepoComputeConfig`, and the `ComputeBackend` service tag in `packages/core/src/compute.ts`.
+   - `GET /api/repos` merges persisted `repo` rows and real workflow flags (today `listRepos` hardcodes `hasDevspaceWorkflow: false`); `PATCH /api/repos/:owner/:name/settings` with owner/admin RBAC; `GET /api/workspaces/:id/verify-runs`.
+5. **`feat(web): dashboard catch-up and compute mode toggle`**
+   - Catch-up on what the dashboard shows wrongly or not at all today: the repo CI badge reads real data, a delete-workspace action (the API exists, the UI does not), and verify-run history on the workspace page.
+   - `DiffViewer` moves from hardcoded `zinc-*` colors to theme tokens.
+   - Per-repo compute mode toggle on [repos.tsx](/home/waishnav/personal/devspace/apps/web/src/routes/repos.tsx), with `GitHub Codespaces` marked as coming until PR 10.
+
+**Phase 1 gate:** unit tests for `--cmd` parsing, dispatch ref/matching, pass-log tail, and `RepoSetupState` detection; `workerd` tests for settings persistence, RBAC, and shadow-ref cleanup; a live `devspace verify typecheck` and `devspace verify --cmd "pnpm --filter @devspace/core test"` on `Waishnav/devspace`; before/after screenshots for PR 5.
+
+### Phase 2: Codespace mode (PRs 6 to 10)
+
+6. **`feat(github): codespaces client`**
+   - `packages/github/src/codespaces.ts` wrapped in Effect: `listRepoCodespaces`, `createRepoCodespace`, `startCodespace`, `stopCodespace`, `deleteCodespace`, `getCodespace`, and `setUserCodespaceSecret` (GitHub public-key sealed box, Workers-compatible).
+   - No re-authorization flow: the GitHub App already carries the Codespaces permissions. First confirm that an app user token can create and manage Codespaces. A per-user `runnerToken` hash in D1.
+7. **`feat(runner): devspace-runner`**
+   - Zero-native-dependency Node 22+ CLI in `packages/runner`.
+   - Typed frames: `hello`, `handoff_in`, `file_op`, `exec_request`, `exec_output`, `exec_result`, `handoff_out`, `cancel`, `shutdown`, `ping/pong`.
+   - Worktree management, file operations, exec with process-group kill, and change capture for `handoff_out`.
+   - `devspace-setup` optionally generates `.devcontainer/devspace/devcontainer.json`.
+8. **`feat(mcp): RepoRunnerDO`**
+   - WebSocket Hibernation, single-flight `ensureStarted()`, idle `alarm()` that syncs back then stops, `CODESPACES_ENABLED` kill switch, daily-hours accounting, typed RPCs.
+9. **`feat(mcp): routing and ownership handoff`**
+   - The stateless Worker routes each tool call by the workspace's `owner` marker (never DO-to-DO loops).
+   - `handoffIn` on wake, `handoffOut` before stop, `needs_wake` recovery, and the daily cap.
+   - REST for the dashboard: `GET /api/repos/:owner/:name/codespace`, `POST .../start`, `POST .../stop`, `POST .../rebuild`, `DELETE .../codespace`.
+10. **`feat(web): codespace card`**
+    - The Warm Codespace card and settings described in section 5.
+
+**Phase 2 gate:** `workerd` tests for `RepoRunnerDO` proving hibernation recovers across `evictDurableObject`, single-flight start never creates two Codespaces, the idle alarm syncs back, stops, and never reschedules, `AUTONOMOUS_JOBS_ENABLED="false"` suppresses alarms, `CODESPACES_ENABLED="false"` blocks creation, and the daily cap blocks a wake. Property tests for ownership: after any interleaving of edge edits, wake, Codespace edits, and stop, the edge and the worktree agree on every file under the ceilings, and a missed sync-back always yields `needs_wake`. Unit tests for the runner's change capture and process-group kill. A live run on `Waishnav/devspace`: edit on the edge, run `pnpm --filter @devspace/core test`, confirm it ran in the Codespace, wait for auto-stop, read the edited file from the edge.
+
+### Phase 3: agent-facing contract (PR 11, draft, experimental)
+
+The bet: agents adapt to an environment when the MCP tells them what it is. PR 11 tests that without changing who decides policy.
+
+- `open_workspace` returns what the workspace can do: where "run a command" lands and where `devspace verify` lands, per the table below.
+- MCP `instructions`: read and plan first, batch edits, and the first machine command wakes a box that bills the user and takes 10 to 30 seconds.
+- Two verbs with different meanings: running a command is iterating; `devspace verify` is the clean-room check before a PR.
+
+| Repo has | Run a command | `devspace verify` |
+| :--- | :--- | :--- |
+| Codespace enabled + CI workflow | Codespace | CI |
+| CI workflow only | Redirects to `devspace verify` | CI |
+| Codespace only | Codespace | Runs in the Codespace |
+| Neither | Explains, points to the setup skill | Same |
+
+No strict phases: a rule that planning cannot wake the machine would break debugging, where investigating means running a repro.
+
+**How it is judged:** PR 2's telemetry against the unconstrained baseline in section 1. If agents adapt, cheap calls and active time before the first machine command rise, and machine-on share falls.
+
+---
+
+## 8. Not in this stack
+
+- **A running app inside the Codespace:** a long-lived dev server, a browser tool that returns screenshots as images, a forwarded URL for the user, and per-repo dev secrets. Sessions that used a browser hold 94% of the measured active hours, so this is the next stack once PR 11's numbers are in.
+- `@pierre/diffs` interactive MCP ext-apps review cards (`packages/ui`) and host-specific tool-surface quirks from v1.
+- `gh stack` stacked PR workflows, and git history beyond the depth-1 clone on the edge.
+- Optional "Dedicated per-task Codespace" override for conflicting multi-service parallel runs.

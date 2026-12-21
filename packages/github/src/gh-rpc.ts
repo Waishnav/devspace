@@ -1,4 +1,4 @@
-import { distillCiLog, parseRepoFullName, type GhRpcRequest, type GhRpcResult } from "@devspace/core";
+import { MAX_CI_LOG_BYTES, distillCiLog, parseRepoFullName, type GhRpcRequest, type GhRpcResult } from "@devspace/core";
 import type { Octokit } from "octokit";
 
 export interface ParsedFlags {
@@ -448,7 +448,8 @@ async function handleRunCommands(
         });
 
         const rawText = String(logResponse.data);
-        lines.push("", `--- Distilled log for ${job.name} ---`, distillCiLog(rawText, { maxLines: 30 }));
+        const boundedText = rawText.length > MAX_CI_LOG_BYTES ? rawText.slice(-MAX_CI_LOG_BYTES) : rawText;
+        lines.push("", `--- Distilled log for ${job.name} ---`, distillCiLog(boundedText, { maxLines: 30 }));
       }
     }
 

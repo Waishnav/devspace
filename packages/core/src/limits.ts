@@ -1,0 +1,14 @@
+export const MAX_HYDRATED_FILES = 1200;
+export const MAX_HYDRATED_BLOB_BYTES = 256 * 1024;
+export const MAX_HYDRATED_TOTAL_BYTES = 25 * 1024 * 1024;
+export const MAX_WORKSPACE_DB_BYTES = 64 * 1024 * 1024;
+export const MAX_WORKSPACE_FILE_BYTES = 1024 * 1024;
+export const MAX_DIRTY_FILES = 200;
+export const MAX_VERIFY_DIRTY_FILES = 100;
+export const MAX_VERIFY_WAIT_SECONDS = 25;
+export const MAX_WORKSPACES_PER_ORG = 25;
+export const MAX_VERIFY_RUNS_PER_ORG_PER_DAY = 50;
+export const DEFAULT_WORKSPACE_IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const ALARM_RESCHEDULE_MIN_DELTA_MS = 60 * 60 * 1000;
+export const MAX_CI_LOG_BYTES = 2 * 1024 * 1024;
+export const MAX_RG_MATCHES = 200;

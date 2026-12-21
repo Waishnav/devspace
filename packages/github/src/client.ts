@@ -1,6 +1,12 @@
 import {
   DEVSPACE_VERIFY_WORKFLOW_PATH,
   GitHubApiError,
+  MAX_CI_LOG_BYTES,
+  MAX_HYDRATED_BLOB_BYTES,
+  MAX_HYDRATED_FILES,
+  MAX_HYDRATED_TOTAL_BYTES,
+  MAX_VERIFY_DIRTY_FILES,
+  MAX_VERIFY_WAIT_SECONDS,
   detectRepoSetupState,
   distillCiLog,
   parseRepoFullName,
@@ -49,11 +55,8 @@ const BINARY_EXTENSIONS = new Set([
   ".dylib",
 ]);
 
-const MAX_BLOB_BYTES = 256 * 1024;
-const MAX_HYDRATED_FILES = 1200;
-
 export function isSkippableVfsPath(filePath: string, sizeBytes?: number): boolean {
-  if (sizeBytes !== undefined && sizeBytes > MAX_BLOB_BYTES) {
+  if (sizeBytes !== undefined && sizeBytes > MAX_HYDRATED_BLOB_BYTES) {
     return true;
   }
 
@@ -130,14 +133,19 @@ export function createGitHubGateway(token: string): GitHubGateway {
   const listRepos = (limit = 30): Effect.Effect<ReadonlyArray<RepoSummary>, GitHubApiError> =>
     Effect.tryPromise({
       try: async () => {
-        const response = await octokit.rest.repos.listForAuthenticatedUser({
-          sort: "pushed",
-          per_page: Math.min(100, Math.max(1, limit)),
-        });
-
+        const perPage = Math.min(100, Math.max(1, limit));
         const items: RepoSummary[] = [];
 
-        for (const repo of response.data) {
+        const pushRepo = (repo: {
+          readonly full_name: string;
+          readonly owner: { readonly login: string };
+          readonly name: string;
+          readonly default_branch?: string;
+          readonly private: boolean;
+          readonly description?: string | null;
+          readonly pushed_at?: string | null;
+          readonly updated_at?: string | null;
+        }): void => {
           items.push({
             fullName: repo.full_name,
             owner: repo.owner.login,
@@ -148,6 +156,41 @@ export function createGitHubGateway(token: string): GitHubGateway {
             hasDevspaceWorkflow: false,
             updatedAt: repo.pushed_at ?? repo.updated_at ?? new Date().toISOString(),
           });
+        };
+
+        // A GitHub App user token (ghu_) can read every public repo the user has, but
+        // can only write where the app is installed. /user/repos returns the former, so
+        // list through the user's installations to show only repos DevSpace can work in.
+        if (token.startsWith("ghu_")) {
+          const installations = await octokit.rest.apps.listInstallationsForAuthenticatedUser({ per_page: 100 });
+
+          for (const installation of installations.data.installations) {
+            if (items.length >= perPage) {
+              break;
+            }
+
+            const repos = await octokit.rest.apps.listInstallationReposForAuthenticatedUser({
+              installation_id: installation.id,
+              per_page: perPage - items.length,
+            });
+
+            for (const repo of repos.data.repositories) {
+              pushRepo(repo);
+            }
+          }
+
+          items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+          return items;
+        }
+
+        const response = await octokit.rest.repos.listForAuthenticatedUser({
+          sort: "pushed",
+          per_page: perPage,
+        });
+
+        for (const repo of response.data) {
+          pushRepo(repo);
         }
 
         return items;
@@ -192,8 +235,9 @@ export function createGitHubGateway(token: string): GitHubGateway {
         });
 
         const allPaths: string[] = [];
-        const blobsToFetch: Array<{ readonly path: string; readonly sha: string }> = [];
+        const blobsToFetch: Array<{ readonly path: string; readonly sha: string; readonly size: number }> = [];
         let skippedFilesCount = 0;
+        let plannedBytes = 0;
 
         for (const entry of treeResponse.data.tree) {
           if (entry.type !== "blob" || !entry.path || !entry.sha) {
@@ -201,16 +245,23 @@ export function createGitHubGateway(token: string): GitHubGateway {
           }
 
           allPaths.push(entry.path);
+          const entrySize = entry.size ?? 0;
 
-          if (isSkippableVfsPath(entry.path, entry.size) || blobsToFetch.length >= MAX_HYDRATED_FILES) {
+          if (
+            isSkippableVfsPath(entry.path, entry.size) ||
+            blobsToFetch.length >= MAX_HYDRATED_FILES ||
+            plannedBytes + entrySize > MAX_HYDRATED_TOTAL_BYTES
+          ) {
             skippedFilesCount += 1;
             continue;
           }
 
-          blobsToFetch.push({ path: entry.path, sha: entry.sha });
+          plannedBytes += entrySize;
+          blobsToFetch.push({ path: entry.path, sha: entry.sha, size: entrySize });
         }
 
         const files = new Map<string, string>();
+        let hydratedBytes = 0;
         const batchSize = 12;
 
         for (let offset = 0; offset < blobsToFetch.length; offset += batchSize) {
@@ -234,6 +285,12 @@ export function createGitHubGateway(token: string): GitHubGateway {
           );
 
           for (const item of fetched) {
+            if (hydratedBytes + item.content.length > MAX_HYDRATED_TOTAL_BYTES) {
+              skippedFilesCount += 1;
+              continue;
+            }
+
+            hydratedBytes += item.content.length;
             files.set(item.path, item.content);
           }
         }
@@ -260,6 +317,12 @@ export function createGitHubGateway(token: string): GitHubGateway {
 
         if (!parsed) {
           throw new Error(`Invalid repo identifier "${input.repo}"`);
+        }
+
+        if (input.changes.length > MAX_VERIFY_DIRTY_FILES) {
+          throw new Error(
+            `Refusing to push ${input.changes.length} changed files (limit: ${MAX_VERIFY_DIRTY_FILES}). Split into smaller changes or push via git.`,
+          );
         }
 
         const baseCommit = await octokit.rest.git.getCommit({
@@ -362,7 +425,9 @@ export function createGitHubGateway(token: string): GitHubGateway {
           job_id: job.id,
         });
 
-        chunks.push(`### ${job.name}\n${distillCiLog(String(logResp.data), { maxLines: 28 })}`);
+        const rawLog = String(logResp.data);
+        const boundedLog = rawLog.length > MAX_CI_LOG_BYTES ? rawLog.slice(-MAX_CI_LOG_BYTES) : rawLog;
+        chunks.push(`### ${job.name}\n${distillCiLog(boundedLog, { maxLines: 28 })}`);
       } catch {
         chunks.push(`### ${job.name}\n(failed job log unavailable)`);
       }
@@ -395,7 +460,7 @@ export function createGitHubGateway(token: string): GitHubGateway {
         }
 
         const startedAt = Date.now();
-        const deadline = startedAt + Math.max(0, Math.min(waitSeconds, 25)) * 1000;
+        const deadline = startedAt + Math.max(0, Math.min(waitSeconds, MAX_VERIFY_WAIT_SECONDS)) * 1000;
 
         while (true) {
           const runResp = await octokit.rest.actions.getWorkflowRun({
@@ -465,7 +530,7 @@ export function createGitHubGateway(token: string): GitHubGateway {
           });
         }
 
-        const deadline = startedAt + Math.max(3, Math.min(input.waitSeconds, 25)) * 1000;
+        const deadline = startedAt + Math.max(3, Math.min(input.waitSeconds, MAX_VERIFY_WAIT_SECONDS)) * 1000;
         let matchedRunId: number | null = null;
 
         while (Date.now() <= deadline) {

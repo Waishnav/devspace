@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --port 8787",
+    "dev": "wrangler dev --port 7677",
     "build": "wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
@@ -16,6 +16,7 @@
     "@devspace/db": "workspace:*",
     "@devspace/github": "workspace:*",
     "@modelcontextprotocol/sdk": "catalog:",
+    "@platformatic/vfs": "^0.5.0",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
     "hono": "catalog:",
@@ -23,6 +24,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
     "@cloudflare/workers-types": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:",

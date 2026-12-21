@@ -2,7 +2,7 @@ import { createDevSpaceAuthClient } from "@devspace/auth/client";
 import type { RepoSummary, WorkspaceDiffSummary, WorkspaceMetadata } from "@devspace/core";
 
 export const MCP_BASE_URL =
-  import.meta.env.VITE_MCP_URL ?? "http://localhost:8787";
+  import.meta.env.VITE_MCP_URL ?? "http://localhost:7677";
 
 export const authClient = createDevSpaceAuthClient(MCP_BASE_URL);
 
@@ -141,27 +141,19 @@ export async function submitOAuthConsent(params: {
   readonly accept: boolean;
   readonly scope?: string;
 }): Promise<{ readonly url?: string; readonly error?: string }> {
-  const response = await fetch(`${MCP_BASE_URL}/api/auth/oauth2/consent${window.location.search}`, {
-    method: "POST",
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      accept: params.accept,
-      scope: params.scope,
-    }),
+  // Goes through the auth client on purpose: its oauth-provider plugin attaches the
+  // signed OAuth query from the page URL, which the consent endpoint requires.
+  const result = await authClient.oauth2.consent({
+    accept: params.accept,
+    scope: params.scope,
   });
 
-  // SAFETY: Better Auth /api/auth/oauth2/consent returns { url } or { error/message }.
-  const data = (await response.json()) as {
-    readonly url?: string;
-    readonly redirectURI?: string;
-    readonly message?: string;
-    readonly error?: string;
-  };
-
-  if (!response.ok) {
-    return { error: data.message ?? data.error ?? `Consent request failed (${response.status})` };
+  if (result.error) {
+    return { error: result.error.message ?? `Consent request failed (${result.error.status})` };
   }
 
-  return { url: data.url ?? data.redirectURI };
+  // SAFETY: Better Auth /oauth2/consent returns the redirect target as `url` or `redirect_uri`.
+  const data = result.data as { readonly url?: string; readonly redirect_uri?: string; readonly redirectURI?: string } | null;
+
+  return { url: data?.url ?? data?.redirect_uri ?? data?.redirectURI };
 }

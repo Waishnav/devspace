@@ -4,6 +4,12 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-04-01",
   "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "head_sampling_rate": 1
+    }
+  },
   "durable_objects": {
     "bindings": [
       {
@@ -27,7 +33,30 @@
     }
   ],
   "vars": {
-    "APP_URL": "http://localhost:3000",
-    "MCP_PUBLIC_URL": "http://localhost:8787"
+    "APP_URL": "http://localhost:7678",
+    "MCP_PUBLIC_URL": "http://localhost:7677",
+    "AUTONOMOUS_JOBS_ENABLED": "false",
+    "DEVSPACE_KILL_SWITCH": "false",
+    "DEVSPACE_VERIFY_ENABLED": "true"
+  },
+  "env": {
+    "preview": {
+      "vars": {
+        "APP_URL": "http://localhost:7678",
+        "MCP_PUBLIC_URL": "http://localhost:7677",
+        "AUTONOMOUS_JOBS_ENABLED": "false",
+        "DEVSPACE_KILL_SWITCH": "false",
+        "DEVSPACE_VERIFY_ENABLED": "true"
+      }
+    },
+    "production": {
+      "vars": {
+        "APP_URL": "https://app.devspace.run",
+        "MCP_PUBLIC_URL": "https://mcp.devspace.run",
+        "AUTONOMOUS_JOBS_ENABLED": "true",
+        "DEVSPACE_KILL_SWITCH": "false",
+        "DEVSPACE_VERIFY_ENABLED": "true"
+      }
+    }
   }
 }

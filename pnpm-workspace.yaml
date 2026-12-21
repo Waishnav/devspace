@@ -9,6 +9,7 @@ catalog:
   vitest: ^4.0.18
   hono: ^4.8.2
   better-auth: 1.7.5
+  jose: ^6.2.3
   "@better-auth/oauth-provider": 1.7.5
   drizzle-orm: ^0.45.2
   drizzle-kit: ^0.31.8

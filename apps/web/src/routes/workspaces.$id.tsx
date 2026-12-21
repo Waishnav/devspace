@@ -5,7 +5,7 @@ import { DiffViewer } from "@/components/DiffViewer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { fetchWorkspaceDiff, fetchWorkspaceStatus } from "@/lib/api";
+import { fetchWorkspaceStatus } from "@/lib/api";
 import { useDevToken } from "@/lib/dev-token";
 
 export const Route = createFileRoute("/workspaces/$id")({
@@ -21,13 +21,8 @@ function WorkspaceDetailRoute() {
     queryFn: () => fetchWorkspaceStatus(id, devToken),
   });
 
-  const diffQuery = useQuery({
-    queryKey: ["workspace-diff", id, devToken],
-    queryFn: () => fetchWorkspaceDiff(id, devToken),
-  });
-
   const meta = statusQuery.data?.metadata;
-  const diff = statusQuery.data?.diff ?? diffQuery.data;
+  const diff = statusQuery.data?.diff;
 
   return (
     <div className="space-y-6">
@@ -60,7 +55,6 @@ function WorkspaceDetailRoute() {
           size="sm"
           onClick={() => {
             void statusQuery.refetch();
-            void diffQuery.refetch();
           }}
         >
           <RefreshCw />
@@ -73,7 +67,7 @@ function WorkspaceDetailRoute() {
       ) : (
         <Card>
           <CardContent className="py-10 text-center text-xs text-muted-foreground">
-            {statusQuery.isLoading || diffQuery.isLoading
+            {statusQuery.isLoading
               ? "Loading workspace diff..."
               : "Workspace not found or not accessible in your active organization."}
           </CardContent>

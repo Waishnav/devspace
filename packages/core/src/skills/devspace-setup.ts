@@ -1,6 +1,7 @@
 import type { RepoSetupState } from "../types.ts";
 
 export const DEVSPACE_VERIFY_WORKFLOW_PATH = ".github/workflows/devspace-verify.yml";
+export const VIRTUAL_SETUP_SKILL_PATH = ".devspace/skills/devspace-setup.md";
 
 export const DEVSPACE_SETUP_SKILL_NAME = "devspace-setup";
 

@@ -56,6 +56,9 @@ export const jwks = sqliteTable("jwks", {
   publicKey: text("public_key").notNull(),
   privateKey: text("private_key").notNull(),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp" }),
+  alg: text("alg"),
+  crv: text("crv"),
 });
 
 export const organization = sqliteTable("organization", {
@@ -88,6 +91,7 @@ export const invitation = sqliteTable("invitation", {
   role: text("role"),
   status: text("status").notNull().default("pending"),
   expiresAt: integer("expires_at", { mode: "timestamp" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(new Date(0)),
   inviterId: text("inviter_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
@@ -97,10 +101,13 @@ export const oauthClient = sqliteTable("oauth_client", {
   id: text("id").primaryKey(),
   clientId: text("client_id").notNull().unique(),
   clientSecret: text("client_secret"),
+  clientDiscoveryId: text("client_discovery_id"),
   disabled: integer("disabled", { mode: "boolean" }).default(false),
   skipConsent: integer("skip_consent", { mode: "boolean" }).default(false),
   enableEndSession: integer("enable_end_session", { mode: "boolean" }).default(false),
+  subjectType: text("subject_type"),
   scopes: text("scopes"),
+  clientCredentialsScopes: text("client_credentials_scopes").default("[]"),
   userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
   createdAt: integer("created_at", { mode: "timestamp" }),
   updatedAt: integer("updated_at", { mode: "timestamp" }),
@@ -115,9 +122,16 @@ export const oauthClient = sqliteTable("oauth_client", {
   softwareStatement: text("software_statement"),
   redirectUris: text("redirect_uris").notNull(),
   postLogoutRedirectUris: text("post_logout_redirect_uris"),
+  backchannelLogoutUri: text("backchannel_logout_uri"),
+  backchannelLogoutSessionRequired: integer("backchannel_logout_session_required", { mode: "boolean" }),
   tokenEndpointAuthMethod: text("token_endpoint_auth_method"),
+  applicationType: text("application_type"),
+  jwks: text("jwks"),
+  jwksUri: text("jwks_uri"),
   grantTypes: text("grant_types"),
   responseTypes: text("response_types"),
+  requirePKCE: integer("require_pkce", { mode: "boolean" }),
+  dpopBoundAccessTokens: integer("dpop_bound_access_tokens", { mode: "boolean" }).default(false),
   public: integer("public", { mode: "boolean" }),
   type: text("type"),
   referenceId: text("reference_id"),
@@ -133,9 +147,17 @@ export const oauthRefreshToken = sqliteTable("oauth_refresh_token", {
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
   referenceId: text("reference_id"),
+  authorizationCodeId: text("authorization_code_id"),
+  resources: text("resources"),
+  requestedUserInfoClaims: text("requested_user_info_claims"),
   expiresAt: integer("expires_at", { mode: "timestamp" }),
   createdAt: integer("created_at", { mode: "timestamp" }),
   revoked: integer("revoked", { mode: "timestamp" }),
+  rotatedAt: integer("rotated_at", { mode: "timestamp" }),
+  rotationReplayResponse: text("rotation_replay_response"),
+  rotationReplayExpiresAt: integer("rotation_replay_expires_at", { mode: "timestamp" }),
+  authTime: integer("auth_time", { mode: "timestamp" }),
+  confirmation: text("confirmation"),
   scopes: text("scopes").notNull(),
 });
 
@@ -146,9 +168,14 @@ export const oauthAccessToken = sqliteTable("oauth_access_token", {
   sessionId: text("session_id"),
   userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
   referenceId: text("reference_id"),
+  authorizationCodeId: text("authorization_code_id"),
+  resources: text("resources"),
+  requestedUserInfoClaims: text("requested_user_info_claims"),
   refreshId: text("refresh_id"),
   expiresAt: integer("expires_at", { mode: "timestamp" }),
   createdAt: integer("created_at", { mode: "timestamp" }),
+  revoked: integer("revoked", { mode: "timestamp" }),
+  confirmation: text("confirmation"),
   scopes: text("scopes").notNull(),
 });
 
@@ -157,9 +184,48 @@ export const oauthConsent = sqliteTable("oauth_consent", {
   clientId: text("client_id").notNull(),
   userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
   referenceId: text("reference_id"),
+  resources: text("resources"),
+  requestedUserInfoClaims: text("requested_user_info_claims"),
   scopes: text("scopes").notNull(),
   createdAt: integer("created_at", { mode: "timestamp" }),
   updatedAt: integer("updated_at", { mode: "timestamp" }),
+});
+
+// Better Auth 1.7 oauth-provider tables. JSON fields stay plain text: the sqlite
+// Drizzle adapter serializes JSON itself (supportsJSON is false for sqlite).
+export const oauthResource = sqliteTable("oauth_resource", {
+  id: text("id").primaryKey(),
+  identifier: text("identifier").notNull().unique(),
+  name: text("name").notNull(),
+  accessTokenTtl: integer("access_token_ttl"),
+  refreshTokenTtl: integer("refresh_token_ttl"),
+  signingAlgorithm: text("signing_algorithm"),
+  signingKeyId: text("signing_key_id"),
+  allowedScopes: text("allowed_scopes"),
+  customClaims: text("custom_claims"),
+  dpopBoundAccessTokensRequired: integer("dpop_bound_access_tokens_required", { mode: "boolean" }).default(false),
+  disabled: integer("disabled", { mode: "boolean" }).default(false),
+  createdAt: integer("created_at", { mode: "timestamp" }),
+  updatedAt: integer("updated_at", { mode: "timestamp" }),
+  policyVersion: integer("policy_version").default(1),
+  metadata: text("metadata"),
+});
+
+export const oauthClientResource = sqliteTable("oauth_client_resource", {
+  id: text("id").primaryKey(),
+  clientId: text("client_id")
+    .notNull()
+    .references(() => oauthClient.clientId, { onDelete: "cascade" }),
+  resourceId: text("resource_id")
+    .notNull()
+    .references(() => oauthResource.identifier, { onDelete: "cascade" }),
+  metadata: text("metadata"),
+  createdAt: integer("created_at", { mode: "timestamp" }),
+});
+
+export const oauthClientAssertion = sqliteTable("oauth_client_assertion", {
+  id: text("id").primaryKey(),
+  expiresAt: integer("expires_at", { mode: "timestamp" }).notNull(),
 });
 
 export const githubInstallation = sqliteTable("github_installation", {

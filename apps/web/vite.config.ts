@@ -8,8 +8,10 @@ import viteTsConfigPaths from "vite-tsconfig-paths";
 
 export default defineConfig({
   server: {
-    port: 3000,
+    port: 7678,
     host: true,
+    // Local dev is reached through a tunnel on a devspace.run subdomain.
+    allowedHosts: [".devspace.run"],
   },
   resolve: {
     alias: {

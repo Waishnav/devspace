@@ -4,16 +4,20 @@ const STORAGE_KEY = "devspace_dev_token";
 
 interface DevTokenContextValue {
   readonly devToken: string;
+  /** False until the saved token has been read from localStorage. */
+  readonly ready: boolean;
   readonly setDevToken: (token: string) => void;
 }
 
 const DevTokenContext = createContext<DevTokenContextValue>({
   devToken: "",
+  ready: false,
   setDevToken: () => {},
 });
 
 export function DevTokenProvider(props: { readonly children: ReactNode }) {
   const [devToken, setDevTokenState] = useState("");
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
     const saved = globalThis.localStorage.getItem(STORAGE_KEY) ?? "";
@@ -21,6 +25,8 @@ export function DevTokenProvider(props: { readonly children: ReactNode }) {
     if (saved.length > 0) {
       setDevTokenState(saved);
     }
+
+    setReady(true);
   }, []);
 
   const setDevToken = (token: string): void => {
@@ -29,7 +35,7 @@ export function DevTokenProvider(props: { readonly children: ReactNode }) {
   };
 
   return (
-    <DevTokenContext.Provider value={{ devToken, setDevToken }}>
+    <DevTokenContext.Provider value={{ devToken, ready, setDevToken }}>
       {props.children}
     </DevTokenContext.Provider>
   );
