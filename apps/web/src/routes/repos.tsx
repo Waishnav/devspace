@@ -1,6 +1,7 @@
 import type { ComputeMode } from "@devspace/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
+import { useRef } from "react";
 import { Cloud, ExternalLink, FolderGit2, Lock, RefreshCw, ShieldCheck, Workflow } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -79,9 +80,15 @@ function RepoRow({ repo, canEditSettings }: { readonly repo: RepoWithSettings; r
   const { devToken } = useDevToken();
   const queryClient = useQueryClient();
 
+  // `disabled` only applies after a re-render; this ref stops a fast double click sending two PATCHes.
+  const inFlight = useRef(false);
+
   const modeMutation = useMutation({
     mutationFn: (computeMode: ComputeMode) => updateRepoSettings(repo, { computeMode }, devToken),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["repos"] }),
+    onSettled: () => {
+      inFlight.current = false;
+    },
   });
 
   const mode = modeMutation.isPending && modeMutation.variables ? modeMutation.variables : repo.settings.computeMode;
@@ -129,9 +136,12 @@ function RepoRow({ repo, canEditSettings }: { readonly repo: RepoWithSettings; r
                 aria-checked={mode === option}
                 disabled={modeMutation.isPending}
                 onClick={() => {
-                  if (option !== repo.settings.computeMode) {
-                    modeMutation.mutate(option);
+                  if (inFlight.current || option === repo.settings.computeMode) {
+                    return;
                   }
+
+                  inFlight.current = true;
+                  modeMutation.mutate(option);
                 }}
                 className={cn(
                   "inline-flex cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-default",

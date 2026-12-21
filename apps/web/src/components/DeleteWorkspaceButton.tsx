@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { deleteWorkspace } from "@/lib/api";
 import { useDevToken } from "@/lib/dev-token";
@@ -16,9 +16,14 @@ export function DeleteWorkspaceButton({
   const { devToken } = useDevToken();
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
+  // `disabled` only applies after a re-render; this ref stops a fast double click sending two DELETEs.
+  const inFlight = useRef(false);
 
   const deleteMutation = useMutation({
     mutationFn: () => deleteWorkspace(workspaceId, devToken),
+    onSettled: () => {
+      inFlight.current = false;
+    },
     onSuccess: async () => {
       setConfirming(false);
       onDeleted?.();
@@ -47,7 +52,14 @@ export function DeleteWorkspaceButton({
         variant="destructive"
         size="sm"
         disabled={deleteMutation.isPending}
-        onClick={() => deleteMutation.mutate()}
+        onClick={() => {
+          if (inFlight.current) {
+            return;
+          }
+
+          inFlight.current = true;
+          deleteMutation.mutate();
+        }}
       >
         {deleteMutation.isPending ? "Deleting..." : "Delete workspace"}
       </Button>
