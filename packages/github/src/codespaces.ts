@@ -103,16 +103,38 @@ function toCodespace(data: GitHubCodespace): Codespace {
   };
 }
 
-function toCodespacesError(operation: string, cause: Error | string): GitHubApiError {
+// GitHub tokens are visible ASCII; anything else can never authenticate and would fail inside fetch.
+const HEADER_SAFE_TOKEN = /^[\x21-\x7e]+$/;
+
+const REDACTED = "[redacted]";
+
+// Callers log these errors, and the HTTP layer can echo the Authorization header into a message.
+// Repeat until gone: a replacement can splice a new occurrence. Each pass shrinks the message
+// when the token is longer than the marker, as every real token is, so the loop ends.
+function redactToken(message: string, token: string): string {
+  if (token.length <= REDACTED.length) {
+    return token.length === 0 ? message : message.replaceAll(token, REDACTED);
+  }
+
+  let redacted = message;
+
+  while (redacted.includes(token)) {
+    redacted = redacted.replaceAll(token, REDACTED);
+  }
+
+  return redacted;
+}
+
+function toCodespacesError(operation: string, cause: Error | string, token: string): GitHubApiError {
   if (!(cause instanceof RequestError)) {
-    return new GitHubApiError({ operation, message: cause instanceof Error ? cause.message : cause });
+    return new GitHubApiError({ operation, message: redactToken(cause instanceof Error ? cause.message : cause, token) });
   }
 
   // GitHub names the app permission a 403 lacks; the caller cannot fix it, the app owner can.
   const accepted = cause.response?.headers["x-accepted-github-permissions"];
   const detail = cause.status === 403 && accepted ? ` The GitHub App needs the permission: ${accepted}.` : "";
 
-  return new GitHubApiError({ operation, status: cause.status, message: `${cause.message}${detail}` });
+  return new GitHubApiError({ operation, status: cause.status, message: redactToken(`${cause.message}${detail}`, token) });
 }
 
 function requireRepo(repo: string): { readonly owner: string; readonly name: string } {
@@ -179,9 +201,21 @@ export function sealGitHubSecret(plaintextValue: string, publicKeyBase64: string
 
 export function createCodespacesClient(token: string): CodespacesClient {
   const octokit = new Octokit({ auth: token });
+  const tokenIsHeaderSafe = HEADER_SAFE_TOKEN.test(token);
 
-  const run = <A>(operation: string, request: () => Promise<A>): Effect.Effect<A, GitHubApiError> =>
-    Effect.tryPromise({ try: request, catch: (err) => toCodespacesError(operation, err instanceof Error ? err : String(err)) });
+  const run = <A>(operation: string, request: () => Promise<A>): Effect.Effect<A, GitHubApiError> => {
+    // Reject before Octokit sees it: its retry plugin would retry the resulting fetch error for ~14 s.
+    if (!tokenIsHeaderSafe) {
+      return Effect.fail(
+        new GitHubApiError({ operation, message: "The GitHub token is not a valid HTTP header value." }),
+      );
+    }
+
+    return Effect.tryPromise({
+      try: request,
+      catch: (err) => toCodespacesError(operation, err instanceof Error ? err : String(err), token),
+    });
+  };
 
   return {
     listRepoCodespaces: (repo) =>

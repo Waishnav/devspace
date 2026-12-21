@@ -493,6 +493,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 22.20.8
+      fast-check:
+        specifier: ^4.10.2
+        version: 4.10.2
       libsodium-wrappers:
         specifier: ^0.8.4
         version: 0.8.4
