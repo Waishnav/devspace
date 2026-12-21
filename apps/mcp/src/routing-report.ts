@@ -1,0 +1,324 @@
+/**
+ * The routing report: how much of each workspace's work the Edge VFS served
+ * before a machine was needed. This is the query the agent-facing experiment is
+ * judged by, so its definitions are fixed here:
+ *
+ * - Input: JSON lines emitted by `logRoutingEvent` (see telemetry.ts). Any other
+ *   line, including other JSON log lines, is ignored.
+ * - Workspace: tool calls are grouped by `workspaceId`; calls without one
+ *   (`list_repos`, refused opens) count only in the overall class totals.
+ * - Order and time: a call's time is its event `timestamp` (emitted when the
+ *   call finishes). Calls are ordered by time, ties in input order.
+ * - Active time: the sum of gaps between consecutive calls of a workspace, where
+ *   a gap over 5 minutes counts as idle (0), the same rule as section 1 of
+ *   docs/v2-plan.md.
+ * - Calls before the first machine: the number of calls before the first
+ *   `machine_needed` call. Share of active time before it: active time up to that
+ *   call divided by the workspace's whole active time. Workspaces that never
+ *   needed a machine are counted separately and left out of both medians, as are
+ *   share values for workspaces with no active time.
+ * - Verify runs: `verify.started` events. Ended in a pull request: at least one
+ *   `workspace.pull_request` event (a successful `gh pr create`).
+ * - Machine-on share: needs machine lifecycle events, which nothing emits yet; it
+ *   is reported as unavailable until they exist.
+ *
+ * Erasable TypeScript only: the CLI (`pnpm telemetry:report`) runs it with Node.
+ */
+
+
+import { z } from "zod";
+
+export const IDLE_GAP_MS = 5 * 60 * 1000;
+
+const CLASSES = ["edge", "machine_needed", "unsupported", "verify"] as const;
+
+type CallClass = (typeof CLASSES)[number];
+
+export type ReportEvent =
+  | {
+      readonly event: "tool.call";
+      readonly at: number;
+      readonly workspaceId: string | undefined;
+      readonly class: CallClass;
+      readonly binary: string | undefined;
+      readonly form: string | undefined;
+    }
+  | { readonly event: "verify.started"; readonly at: number; readonly workspaceId: string }
+  | { readonly event: "verify.finished"; readonly at: number; readonly workspaceId: string; readonly status: string }
+  | { readonly event: "workspace.pull_request"; readonly at: number; readonly workspaceId: string }
+  | { readonly event: "machine.lifecycle"; readonly at: number };
+
+const Timestamp = z.string().transform((value, ctx) => {
+  const at = Date.parse(value);
+
+  if (!Number.isFinite(at)) {
+    ctx.addIssue({ code: "custom", message: "invalid timestamp" });
+
+    return z.NEVER;
+  }
+
+  return at;
+});
+
+const Label = z
+  .string()
+  .optional()
+  .transform((value) => (value === "" ? undefined : value));
+
+const RoutingLine = z.union([
+  z.object({
+    timestamp: Timestamp,
+    event: z.literal("tool.call"),
+    workspaceId: Label,
+    class: z.enum(CLASSES),
+    binary: Label,
+    form: Label,
+  }),
+  z.object({
+    timestamp: Timestamp,
+    event: z.enum(["verify.started", "workspace.pull_request"]),
+    workspaceId: z.string().min(1),
+  }),
+  z.object({
+    timestamp: Timestamp,
+    event: z.literal("verify.finished"),
+    workspaceId: z.string().min(1),
+    status: Label,
+  }),
+  z
+    .object({ timestamp: Timestamp, event: z.string().startsWith("machine.") })
+    .transform((record) => ({ timestamp: record.timestamp, event: "machine.lifecycle" as const })),
+]);
+
+function parseJson(text: string): z.ZodSafeParseResult<z.infer<typeof RoutingLine>> | undefined {
+  try {
+    return RoutingLine.safeParse(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads one log line; anything that is not a routing event yields undefined. */
+export function parseReportEvent(line: string): ReportEvent | undefined {
+  const start = line.indexOf("{");
+  const parsed = start === -1 ? undefined : parseJson(line.slice(start));
+
+  if (!parsed?.success) {
+    return undefined;
+  }
+
+  const record = parsed.data;
+  const at = record.timestamp;
+
+  switch (record.event) {
+    case "tool.call":
+      return { event: "tool.call", at, workspaceId: record.workspaceId, class: record.class, binary: record.binary, form: record.form };
+    case "verify.started":
+    case "workspace.pull_request":
+      return { event: record.event, at, workspaceId: record.workspaceId };
+    case "verify.finished":
+      return { event: "verify.finished", at, workspaceId: record.workspaceId, status: record.status ?? "unknown" };
+    case "machine.lifecycle":
+      return { event: "machine.lifecycle", at };
+  }
+}
+
+export function parseReportEvents(text: string): ReportEvent[] {
+  return text.split(/\r?\n/).flatMap((line) => {
+    const parsed = parseReportEvent(line);
+
+    return parsed ? [parsed] : [];
+  });
+}
+
+export interface WorkspaceRouting {
+  readonly workspaceId: string;
+  readonly calls: number;
+  readonly byClass: Readonly<Record<CallClass, number>>;
+  /** null when the workspace never needed a machine. */
+  readonly callsBeforeFirstMachine: number | null;
+  readonly activeMs: number;
+  /** null when the workspace never needed a machine or had no active time. */
+  readonly activeShareBeforeFirstMachine: number | null;
+  readonly verifyRuns: number;
+  readonly endedInPullRequest: boolean;
+}
+
+export interface RoutingReport {
+  readonly workspaces: ReadonlyArray<WorkspaceRouting>;
+  readonly overall: {
+    readonly calls: number;
+    readonly byClass: Readonly<Record<CallClass, number>>;
+    readonly workspacesNeedingMachine: number;
+    readonly workspacesNeverNeedingMachine: number;
+    readonly medianCallsBeforeFirstMachine: number | null;
+    readonly medianActiveShareBeforeFirstMachine: number | null;
+    readonly topMachineBinaries: ReadonlyArray<readonly [string, number]>;
+    readonly topUnsupportedForms: ReadonlyArray<readonly [string, number]>;
+    readonly verifyRuns: number;
+    readonly verifyOutcomes: ReadonlyArray<readonly [string, number]>;
+    readonly workspacesEndedInPullRequest: number;
+    readonly machineOnShare: "unavailable";
+  };
+}
+
+function emptyClassCounts(): Record<CallClass, number> {
+  return { edge: 0, machine_needed: 0, unsupported: 0, verify: 0 };
+}
+
+export function median(values: ReadonlyArray<number>): number | null {
+  if (values.length === 0) {
+    return null;
+  }
+
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+
+  return sorted.length % 2 === 1 ? (sorted[mid] ?? null) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
+function tally(keys: ReadonlyArray<string>, limit: number): Array<readonly [string, number]> {
+  const counts = new Map<string, number>();
+
+  for (const key of keys) {
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, limit);
+}
+
+/** Active time over a time-ordered list of call times, counting gaps over IDLE_GAP_MS as idle. */
+function activeMs(times: ReadonlyArray<number>): number {
+  let total = 0;
+
+  for (let index = 1; index < times.length; index += 1) {
+    const gap = (times[index] ?? 0) - (times[index - 1] ?? 0);
+    total += gap <= IDLE_GAP_MS ? gap : 0;
+  }
+
+  return total;
+}
+
+export function computeRoutingReport(events: ReadonlyArray<ReportEvent>): RoutingReport {
+  // Stable sort: ties keep input order.
+  const ordered = events.map((event, index) => ({ event, index })).sort((a, b) => a.event.at - b.event.at || a.index - b.index);
+  const calls = ordered.flatMap(({ event }) => (event.event === "tool.call" ? [event] : []));
+  const ids = new Set<string>();
+
+  for (const { event } of ordered) {
+    if (event.event !== "machine.lifecycle" && event.workspaceId !== undefined) {
+      ids.add(event.workspaceId);
+    }
+  }
+
+  const workspaces = [...ids].sort().map((workspaceId): WorkspaceRouting => {
+    const own = calls.filter((call) => call.workspaceId === workspaceId);
+    const byClass = emptyClassCounts();
+
+    for (const call of own) {
+      byClass[call.class] += 1;
+    }
+
+    const firstMachine = own.findIndex((call) => call.class === "machine_needed");
+    const times = own.map((call) => call.at);
+    const total = activeMs(times);
+    const before = firstMachine === -1 ? 0 : activeMs(times.slice(0, firstMachine + 1));
+
+    return {
+      workspaceId,
+      calls: own.length,
+      byClass,
+      callsBeforeFirstMachine: firstMachine === -1 ? null : firstMachine,
+      activeMs: total,
+      activeShareBeforeFirstMachine: firstMachine === -1 || total === 0 ? null : before / total,
+      verifyRuns: ordered.filter(({ event }) => event.event === "verify.started" && event.workspaceId === workspaceId).length,
+      endedInPullRequest: ordered.some(
+        ({ event }) => event.event === "workspace.pull_request" && event.workspaceId === workspaceId,
+      ),
+    };
+  });
+
+  const byClass = emptyClassCounts();
+
+  for (const call of calls) {
+    byClass[call.class] += 1;
+  }
+
+  const needing = workspaces.filter((workspace) => workspace.callsBeforeFirstMachine !== null);
+
+  return {
+    workspaces,
+    overall: {
+      calls: calls.length,
+      byClass,
+      workspacesNeedingMachine: needing.length,
+      workspacesNeverNeedingMachine: workspaces.length - needing.length,
+      medianCallsBeforeFirstMachine: median(needing.flatMap((workspace) => workspace.callsBeforeFirstMachine ?? [])),
+      medianActiveShareBeforeFirstMachine: median(
+        needing.flatMap((workspace) => workspace.activeShareBeforeFirstMachine ?? []),
+      ),
+      topMachineBinaries: tally(
+        calls.flatMap((call) => (call.class === "machine_needed" && call.binary ? [call.binary] : [])),
+        10,
+      ),
+      topUnsupportedForms: tally(
+        calls.flatMap((call) => (call.class === "unsupported" && call.form ? [call.form] : [])),
+        10,
+      ),
+      verifyRuns: ordered.filter(({ event }) => event.event === "verify.started").length,
+      verifyOutcomes: tally(
+        ordered.flatMap(({ event }) => (event.event === "verify.finished" ? [event.status] : [])),
+        10,
+      ),
+      workspacesEndedInPullRequest: workspaces.filter((workspace) => workspace.endedInPullRequest).length,
+      machineOnShare: "unavailable",
+    },
+  };
+}
+
+function percent(share: number | null): string {
+  return share === null ? "n/a" : `${(share * 100).toFixed(1)}%`;
+}
+
+function seconds(ms: number): string {
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function classLine(byClass: Readonly<Record<CallClass, number>>): string {
+  return CLASSES.map((name) => `${name}=${byClass[name]}`).join(" ");
+}
+
+export function formatRoutingReport(report: RoutingReport): string {
+  const lines: string[] = [];
+
+  for (const workspace of report.workspaces) {
+    lines.push(
+      `workspace ${workspace.workspaceId}`,
+      `  calls: ${workspace.calls} (${classLine(workspace.byClass)})`,
+      `  calls before first machine_needed: ${workspace.callsBeforeFirstMachine ?? "never needed a machine"}`,
+      `  active time: ${seconds(workspace.activeMs)}, share before first machine_needed: ${percent(workspace.activeShareBeforeFirstMachine)}`,
+      `  verify runs: ${workspace.verifyRuns}`,
+      `  ended in a pull request: ${workspace.endedInPullRequest ? "yes" : "no"}`,
+    );
+  }
+
+  const overall = report.overall;
+
+  const pairs = (entries: ReadonlyArray<readonly [string, number]>) =>
+    entries.length === 0 ? "none" : entries.map(([key, count]) => `${key} (${count})`).join(", ");
+
+  lines.push(
+    "overall",
+    `  workspaces: ${report.workspaces.length} (${overall.workspacesNeedingMachine} needed a machine, ${overall.workspacesNeverNeedingMachine} never did)`,
+    `  calls: ${overall.calls} (${classLine(overall.byClass)})`,
+    `  median calls before first machine_needed: ${overall.medianCallsBeforeFirstMachine ?? "n/a"}`,
+    `  median share of active time before first machine_needed: ${percent(overall.medianActiveShareBeforeFirstMachine)}`,
+    `  top machine_needed binaries: ${pairs(overall.topMachineBinaries)}`,
+    `  top unsupported forms: ${pairs(overall.topUnsupportedForms)}`,
+    `  verify runs: ${overall.verifyRuns} (outcomes: ${pairs(overall.verifyOutcomes)})`,
+    `  workspaces ended in a pull request: ${overall.workspacesEndedInPullRequest}`,
+    "  machine-on share of active time: unavailable (no machine lifecycle events yet)",
+  );
+
+  return `${lines.join("\n")}\n`;
+}

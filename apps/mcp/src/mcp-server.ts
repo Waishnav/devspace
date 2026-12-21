@@ -13,7 +13,7 @@ import { Effect } from "effect";
 import { z } from "zod";
 import type { WorkerEnv } from "./env.ts";
 import { recordRepoSetupState } from "./repo-settings.ts";
-import { logCostEvent } from "./telemetry.ts";
+import { classifyCall, logCostEvent, logRoutingEvent, type CallSignal } from "./telemetry.ts";
 import { tryExecuteWorkerCommand } from "./worker-commands.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 import {
@@ -108,6 +108,11 @@ async function checkAppInstalled(
   return `DevSpace's GitHub App is not installed on ${repoFullName}, so changes made there could never be pushed. ${install}, then call open_workspace again.`;
 }
 
+interface ToolCallRecord {
+  workspaceId: string | undefined;
+  signals: ReadonlyArray<CallSignal>;
+}
+
 export type WaitUntilFn = (task: Promise<void>) => void;
 
 function runWaitUntil(waitUntil: WaitUntilFn | undefined, task: Promise<void>): void {
@@ -130,6 +135,45 @@ export function createDevSpaceMcpServer(
     version: "2.0.0",
   });
 
+  /**
+   * Runs one tool call and emits exactly one `tool.call` event for it, whether it
+   * returns, reports an error or throws. Handlers add what they learn to `call`.
+   */
+  const trackToolCall = async <T extends { readonly isError?: boolean }>(
+    tool: string,
+    workspaceId: string | undefined,
+    handler: (call: ToolCallRecord) => Promise<T>,
+  ): Promise<T> => {
+    const call: ToolCallRecord = { workspaceId, signals: [] };
+    const startedAt = Date.now();
+    let isError = true;
+
+    try {
+      const result = await handler(call);
+      isError = result.isError === true;
+
+      return result;
+    } finally {
+      logRoutingEvent({
+        event: "tool.call",
+        organizationId: principal.organizationId,
+        workspaceId: call.workspaceId,
+        tool,
+        ...classifyCall(call.signals),
+        isError,
+        elapsedMs: Date.now() - startedAt,
+      });
+
+      if (call.workspaceId && call.signals.some((signal) => signal.kind === "pull_request")) {
+        logRoutingEvent({
+          event: "workspace.pull_request",
+          organizationId: principal.organizationId,
+          workspaceId: call.workspaceId,
+        });
+      }
+    }
+  };
+
   server.registerTool(
     "list_repos",
     {
@@ -140,39 +184,40 @@ export function createDevSpaceMcpServer(
         limit: z.number().int().min(1).max(50).optional().describe("Maximum repositories to return (default 25)."),
       },
     },
-    async ({ limit }) => {
-      if (!principal.githubToken) {
+    async ({ limit }) =>
+      trackToolCall("list_repos", undefined, async (call) => {
+        if (!principal.githubToken) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "No GitHub token linked to this session. Sign in with GitHub at DevSpace." }],
+          };
+        }
+
+        const gateway = createGitHubGateway(principal.githubToken);
+        const exit = await Effect.runPromiseExit(gateway.listRepos(limit ?? 25));
+
+        if (exit._tag === "Failure") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Failed to list repos: ${String(exit.cause)}` }],
+          };
+        }
+
+        const lines: string[] = [];
+
+        for (const repo of exit.value) {
+          lines.push(`${repo.fullName} (${repo.defaultBranch}, ${repo.private ? "private" : "public"}) - ${repo.description}`);
+        }
+
         return {
-          isError: true,
-          content: [{ type: "text", text: "No GitHub token linked to this session. Sign in with GitHub at DevSpace." }],
+          content: [
+            {
+              type: "text",
+              text: lines.length > 0 ? lines.join("\n") : "No repositories found.",
+            },
+          ],
         };
-      }
-
-      const gateway = createGitHubGateway(principal.githubToken);
-      const exit = await Effect.runPromiseExit(gateway.listRepos(limit ?? 25));
-
-      if (exit._tag === "Failure") {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Failed to list repos: ${String(exit.cause)}` }],
-        };
-      }
-
-      const lines: string[] = [];
-
-      for (const repo of exit.value) {
-        lines.push(`${repo.fullName} (${repo.defaultBranch}, ${repo.private ? "private" : "public"}) - ${repo.description}`);
-      }
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: lines.length > 0 ? lines.join("\n") : "No repositories found.",
-          },
-        ],
-      };
-    },
+      }),
   );
 
   server.registerTool(
@@ -189,172 +234,174 @@ export function createDevSpaceMcpServer(
         task: z.string().optional().describe("Short description of the task you are working on."),
       },
     },
-    async ({ repo, ref, branch, workspace_id, task }) => {
-      if (env.DEVSPACE_KILL_SWITCH === "true") {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "DevSpace workspace creation is temporarily disabled by circuit breaker." }],
-        };
-      }
-
-      if (!principal.githubToken) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "No GitHub token linked to this session. Sign in with GitHub first." }],
-        };
-      }
-
-      const parsedRepo = parseRepoFullName(repo);
-
-      if (!parsedRepo) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Invalid repo "${repo}". Use "owner/repo".` }],
-        };
-      }
-
-      if (!workspace_id) {
-        const quotaError = await checkActiveWorkspaceQuota(env, principal.organizationId);
-
-        if (quotaError) {
+    async ({ repo, ref, branch, workspace_id, task }) =>
+      trackToolCall("open_workspace", workspace_id, async (call) => {
+        if (env.DEVSPACE_KILL_SWITCH === "true") {
           return {
             isError: true,
-            content: [{ type: "text", text: quotaError }],
+            content: [{ type: "text", text: "DevSpace workspace creation is temporarily disabled by circuit breaker." }],
           };
         }
 
-        const installError = await checkAppInstalled(env, principal, parsedRepo.fullName);
-
-        if (installError) {
+        if (!principal.githubToken) {
           return {
             isError: true,
-            content: [{ type: "text", text: installError }],
-          };
-        }
-      }
-
-      const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      const workspaceId = workspace_id ?? `ws_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
-      const stub = getWorkspaceStub(env, principal.organizationId, workspaceId);
-
-      let data: OpenWorkspaceRpcResult = await stub.open({
-        operationId,
-        workspaceId,
-        organizationId: principal.organizationId,
-        userId: principal.userId,
-        repo: parsedRepo.fullName,
-        ref,
-        branch,
-        task,
-        githubToken: principal.githubToken,
-        githubLogin: principal.githubLogin,
-      });
-
-      if (data.ok && data.needsApiHydration) {
-        const gateway = createGitHubGateway(principal.githubToken);
-        const snapshotExit = await Effect.runPromiseExit(gateway.hydrateRepo(parsedRepo.fullName, ref));
-
-        if (snapshotExit._tag === "Failure") {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `open_workspace hydration failed: ${String(snapshotExit.cause)}` }],
+            content: [{ type: "text", text: "No GitHub token linked to this session. Sign in with GitHub first." }],
           };
         }
 
-        const snapshot = snapshotExit.value;
-        const files: SerializedWorkspaceFile[] = [];
+        const parsedRepo = parseRepoFullName(repo);
 
-        for (const [filePath, content] of snapshot.files.entries()) {
-          files.push({ path: filePath, content });
+        if (!parsedRepo) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Invalid repo "${repo}". Use "owner/repo".` }],
+          };
         }
 
-        data = await stub.hydrateFromSnapshot({
+        if (!workspace_id) {
+          const quotaError = await checkActiveWorkspaceQuota(env, principal.organizationId);
+
+          if (quotaError) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: quotaError }],
+            };
+          }
+
+          const installError = await checkAppInstalled(env, principal, parsedRepo.fullName);
+
+          if (installError) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: installError }],
+            };
+          }
+        }
+
+        const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const workspaceId = workspace_id ?? `ws_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+      call.workspaceId = workspaceId;
+        const stub = getWorkspaceStub(env, principal.organizationId, workspaceId);
+
+        let data: OpenWorkspaceRpcResult = await stub.open({
           operationId,
           workspaceId,
           organizationId: principal.organizationId,
           userId: principal.userId,
-          repo: snapshot.repo,
-          baseRef: snapshot.baseRef,
-          baseSha: snapshot.baseSha,
+          repo: parsedRepo.fullName,
+          ref,
           branch,
           task,
-          skippedFilesCount: snapshot.skippedFilesCount,
-          files,
+          githubToken: principal.githubToken,
+          githubLogin: principal.githubLogin,
         });
-      }
 
-      if (!data.ok || data.needsApiHydration) {
-        const message = data.ok ? "Failed to hydrate workspace." : data.error;
+        if (data.ok && data.needsApiHydration) {
+          const gateway = createGitHubGateway(principal.githubToken);
+          const snapshotExit = await Effect.runPromiseExit(gateway.hydrateRepo(parsedRepo.fullName, ref));
 
-        return {
-          isError: true,
-          content: [{ type: "text", text: `open_workspace failed: ${message}` }],
-        };
-      }
+          if (snapshotExit._tag === "Failure") {
+            return {
+              isError: true,
+              content: [{ type: "text", text: `open_workspace hydration failed: ${String(snapshotExit.cause)}` }],
+            };
+          }
 
-      const db = createDb(env.DB);
-      const now = new Date();
+          const snapshot = snapshotExit.value;
+          const files: SerializedWorkspaceFile[] = [];
 
-      try {
-        await db
-          .insert(workspace)
-          .values({
-            id: workspaceId,
+          for (const [filePath, content] of snapshot.files.entries()) {
+            files.push({ path: filePath, content });
+          }
+
+          data = await stub.hydrateFromSnapshot({
+            operationId,
+            workspaceId,
             organizationId: principal.organizationId,
             userId: principal.userId,
-            repoFullName: data.metadata.repo,
-            baseRef: data.metadata.baseRef,
-            baseSha: data.metadata.baseSha,
-            branchName: data.metadata.branchName,
-            task: task ?? null,
-            status: "active",
-            dirtyFilesCount: data.diff.files.length,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .onConflictDoUpdate({
-            target: workspace.id,
-            set: { updatedAt: now, status: "active" },
+            repo: snapshot.repo,
+            baseRef: snapshot.baseRef,
+            baseSha: snapshot.baseSha,
+            branch,
+            task,
+            skippedFilesCount: snapshot.skippedFilesCount,
+            files,
           });
+        }
 
-        // GET /api/repos reads the CI badge from here instead of asking GitHub per repository.
-        await recordRepoSetupState(db, principal.organizationId, data.metadata.repo, data.metadata.setupState);
-      } catch (err) {
-        logCostEvent({
-          event: "workspace.open.d1_upsert_failed",
-          operationId,
-          organizationId: principal.organizationId,
-          origin: "mcp",
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+        if (!data.ok || data.needsApiHydration) {
+          const message = data.ok ? "Failed to hydrate workspace." : data.error;
 
-      const lines: string[] = [
-        `${data.resumed ? "Resumed" : "Opened"} workspace ${workspaceId} for ${data.metadata.repo}`,
-        `Base: ${data.metadata.baseRef} (${data.metadata.baseSha.slice(0, 8)}) | Branch: ${data.metadata.branchName}`,
-        `Environment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with \`devspace verify [target]\`).`,
-      ];
+          return {
+            isError: true,
+            content: [{ type: "text", text: `open_workspace failed: ${message}` }],
+          };
+        }
 
-      if (data.topLevel.length > 0) {
-        lines.push(`Top-level entries: ${data.topLevel.join(", ")}`);
-      }
+        const db = createDb(env.DB);
+        const now = new Date();
 
-      if (data.metadata.setupState.hasDevspaceWorkflow) {
-        lines.push(`CI Verification: configured (.github/workflows/devspace-verify.yml).`);
-      } else {
-        lines.push(
-          `CI Verification: NOT configured yet. Built-in skill \`${DEVSPACE_SETUP_SKILL_NAME}\` is available. Read \`${VIRTUAL_SETUP_SKILL_PATH}\` if the user wants to configure fast CI verification for this repo.`,
-        );
-      }
+        try {
+          await db
+            .insert(workspace)
+            .values({
+              id: workspaceId,
+              organizationId: principal.organizationId,
+              userId: principal.userId,
+              repoFullName: data.metadata.repo,
+              baseRef: data.metadata.baseRef,
+              baseSha: data.metadata.baseSha,
+              branchName: data.metadata.branchName,
+              task: task ?? null,
+              status: "active",
+              dirtyFilesCount: data.diff.files.length,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: workspace.id,
+              set: { updatedAt: now, status: "active" },
+            });
 
-      if (data.agentsContent) {
-        lines.push("", "--- Loaded AGENTS.md ---", data.agentsContent.slice(0, 4000));
-      }
+          // GET /api/repos reads the CI badge from here instead of asking GitHub per repository.
+          await recordRepoSetupState(db, principal.organizationId, data.metadata.repo, data.metadata.setupState);
+        } catch (err) {
+          logCostEvent({
+            event: "workspace.open.d1_upsert_failed",
+            operationId,
+            organizationId: principal.organizationId,
+            origin: "mcp",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
 
-      return {
-        content: [{ type: "text", text: lines.join("\n") }],
-      };
-    },
+        const lines: string[] = [
+          `${data.resumed ? "Resumed" : "Opened"} workspace ${workspaceId} for ${data.metadata.repo}`,
+          `Base: ${data.metadata.baseRef} (${data.metadata.baseSha.slice(0, 8)}) | Branch: ${data.metadata.branchName}`,
+          `Environment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with \`devspace verify [target]\`).`,
+        ];
+
+        if (data.topLevel.length > 0) {
+          lines.push(`Top-level entries: ${data.topLevel.join(", ")}`);
+        }
+
+        if (data.metadata.setupState.hasDevspaceWorkflow) {
+          lines.push(`CI Verification: configured (.github/workflows/devspace-verify.yml).`);
+        } else {
+          lines.push(
+            `CI Verification: NOT configured yet. Built-in skill \`${DEVSPACE_SETUP_SKILL_NAME}\` is available. Read \`${VIRTUAL_SETUP_SKILL_PATH}\` if the user wants to configure fast CI verification for this repo.`,
+          );
+        }
+
+        if (data.agentsContent) {
+          lines.push("", "--- Loaded AGENTS.md ---", data.agentsContent.slice(0, 4000));
+        }
+
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+        };
+      }),
   );
 
   server.registerTool(
@@ -369,25 +416,26 @@ export function createDevSpaceMcpServer(
         limit: z.number().int().positive().optional().describe("Max lines to return (default 500)."),
       },
     },
-    async ({ workspace_id, path, offset, limit }) => {
-      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+    async ({ workspace_id, path, offset, limit }) =>
+      trackToolCall("read", workspace_id, async (call) => {
+        const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const data = await stub.readFile({
-        organizationId: principal.organizationId,
-        path,
-        offset,
-        limit,
-      });
+        const data = await stub.readFile({
+          organizationId: principal.organizationId,
+          path,
+          offset,
+          limit,
+        });
 
-      if (!data.ok) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: data.error }],
-        };
-      }
+        if (!data.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: data.error }],
+          };
+        }
 
-      return { content: [{ type: "text", text: data.content }] };
-    },
+        return { content: [{ type: "text", text: data.content }] };
+      }),
   );
 
   server.registerTool(
@@ -401,26 +449,27 @@ export function createDevSpaceMcpServer(
         content: z.string(),
       },
     },
-    async ({ workspace_id, path, content }) => {
-      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+    async ({ workspace_id, path, content }) =>
+      trackToolCall("write", workspace_id, async (call) => {
+        const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const data = await stub.writeFile({
-        organizationId: principal.organizationId,
-        path,
-        content,
-      });
+        const data = await stub.writeFile({
+          organizationId: principal.organizationId,
+          path,
+          content,
+        });
 
-      if (!data.ok) {
+        if (!data.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: data.error }],
+          };
+        }
+
         return {
-          isError: true,
-          content: [{ type: "text", text: data.error }],
+          content: [{ type: "text", text: `Wrote ${data.bytes} bytes to ${data.path}` }],
         };
-      }
-
-      return {
-        content: [{ type: "text", text: `Wrote ${data.bytes} bytes to ${data.path}` }],
-      };
-    },
+      }),
   );
 
   server.registerTool(
@@ -441,31 +490,32 @@ export function createDevSpaceMcpServer(
           .min(1),
       },
     },
-    async ({ workspace_id, path, edits }) => {
-      const normalizedEdits = edits.map((item) => ({
-        oldText: item.old_text,
-        newText: item.new_text,
-      }));
+    async ({ workspace_id, path, edits }) =>
+      trackToolCall("edit", workspace_id, async (call) => {
+        const normalizedEdits = edits.map((item) => ({
+          oldText: item.old_text,
+          newText: item.new_text,
+        }));
 
-      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+        const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const data = await stub.editFile({
-        organizationId: principal.organizationId,
-        path,
-        edits: normalizedEdits,
-      });
+        const data = await stub.editFile({
+          organizationId: principal.organizationId,
+          path,
+          edits: normalizedEdits,
+        });
 
-      if (!data.ok) {
+        if (!data.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: data.error }],
+          };
+        }
+
         return {
-          isError: true,
-          content: [{ type: "text", text: data.error }],
+          content: [{ type: "text", text: `Applied ${data.appliedCount} edit(s) to ${data.path}` }],
         };
-      }
-
-      return {
-        content: [{ type: "text", text: `Applied ${data.appliedCount} edit(s) to ${data.path}` }],
-      };
-    },
+      }),
   );
 
   server.registerTool(
@@ -479,72 +529,76 @@ export function createDevSpaceMcpServer(
         command: z.string().min(1),
       },
     },
-    async ({ workspace_id, command }) => {
-      const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+    async ({ workspace_id, command }) =>
+      trackToolCall("bash", workspace_id, async (call) => {
+        const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
 
-      const workerOutput = await tryExecuteWorkerCommand({
-        env,
-        principal,
-        workspaceId: workspace_id,
-        stub,
-        command,
-        operationId,
-      });
+        const workerOutput = await tryExecuteWorkerCommand({
+          env,
+          principal,
+          workspaceId: workspace_id,
+          stub,
+          command,
+          operationId,
+        });
 
-      if (workerOutput) {
-        const chunks: string[] = [];
+        if (workerOutput) {
+          call.signals = workerOutput.signals;
+          const chunks: string[] = [];
 
-        if (workerOutput.stdout.length > 0) {
-          chunks.push(workerOutput.stdout.trimEnd());
+          if (workerOutput.stdout.length > 0) {
+            chunks.push(workerOutput.stdout.trimEnd());
+          }
+
+          if (workerOutput.stderr.length > 0) {
+            chunks.push(workerOutput.stderr.trimEnd());
+          }
+
+          if (chunks.length === 0) {
+            chunks.push(`(exit code ${workerOutput.exitCode})`);
+          }
+
+          return {
+            isError: workerOutput.exitCode !== 0,
+            content: [{ type: "text", text: chunks.join("\n") }],
+          };
         }
 
-        if (workerOutput.stderr.length > 0) {
-          chunks.push(workerOutput.stderr.trimEnd());
+        const data = await stub.execBash({
+          organizationId: principal.organizationId,
+          command,
+          githubToken: principal.githubToken,
+        });
+
+        if (!data.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: data.error }],
+          };
+        }
+
+        call.signals = data.signals;
+
+        const chunks: string[] = [];
+
+        if (data.stdout.length > 0) {
+          chunks.push(data.stdout.trimEnd());
+        }
+
+        if (data.stderr.length > 0) {
+          chunks.push(data.stderr.trimEnd());
         }
 
         if (chunks.length === 0) {
-          chunks.push(`(exit code ${workerOutput.exitCode})`);
+          chunks.push(`(exit code ${data.exitCode})`);
         }
 
         return {
-          isError: workerOutput.exitCode !== 0,
+          isError: data.exitCode !== 0,
           content: [{ type: "text", text: chunks.join("\n") }],
         };
-      }
-
-      const data = await stub.execBash({
-        organizationId: principal.organizationId,
-        command,
-        githubToken: principal.githubToken,
-      });
-
-      if (!data.ok) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: data.error }],
-        };
-      }
-
-      const chunks: string[] = [];
-
-      if (data.stdout.length > 0) {
-        chunks.push(data.stdout.trimEnd());
-      }
-
-      if (data.stderr.length > 0) {
-        chunks.push(data.stderr.trimEnd());
-      }
-
-      if (chunks.length === 0) {
-        chunks.push(`(exit code ${data.exitCode})`);
-      }
-
-      return {
-        isError: data.exitCode !== 0,
-        content: [{ type: "text", text: chunks.join("\n") }],
-      };
-    },
+      }),
   );
 
   server.registerTool(
@@ -556,57 +610,58 @@ export function createDevSpaceMcpServer(
         workspace_id: z.string().min(1),
       },
     },
-    async ({ workspace_id }) => {
-      const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
-      const data = await stub.getDiff(principal.organizationId);
+    async ({ workspace_id }) =>
+      trackToolCall("show_changes", workspace_id, async (call) => {
+        const stub = getWorkspaceStub(env, principal.organizationId, workspace_id);
+        const data = await stub.getDiff(principal.organizationId);
 
-      if (!data.ok) {
+        if (!data.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: data.error }],
+          };
+        }
+
+        const { diff } = data;
+
+        runWaitUntil(
+          waitUntil,
+          (async () => {
+            try {
+              const db = createDb(env.DB);
+
+              await db
+                .update(workspace)
+                .set({ dirtyFilesCount: diff.files.length, updatedAt: new Date() })
+                .where(eq(workspace.id, workspace_id));
+            } catch (err) {
+              logCostEvent({
+                event: "workspace.show_changes.d1_update_failed",
+                organizationId: principal.organizationId,
+                origin: "mcp",
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          })(),
+        );
+
+        if (diff.files.length === 0) {
+          return { content: [{ type: "text", text: "No changes in workspace." }] };
+        }
+
+        const reviewUrl = `${env.APP_URL.replace(/\/$/, "")}/workspaces/${workspace_id}`;
+
+        const header = [
+          `${diff.files.length} file(s) changed (+${diff.totalAdditions} -${diff.totalDeletions}) on ${diff.repo}`,
+          `Review diff UI: ${reviewUrl}`,
+          "",
+          diff.unifiedDiff,
+        ].join("\n");
+
         return {
-          isError: true,
-          content: [{ type: "text", text: data.error }],
+          content: [{ type: "text", text: header }],
         };
-      }
-
-      const { diff } = data;
-
-      runWaitUntil(
-        waitUntil,
-        (async () => {
-          try {
-            const db = createDb(env.DB);
-
-            await db
-              .update(workspace)
-              .set({ dirtyFilesCount: diff.files.length, updatedAt: new Date() })
-              .where(eq(workspace.id, workspace_id));
-          } catch (err) {
-            logCostEvent({
-              event: "workspace.show_changes.d1_update_failed",
-              organizationId: principal.organizationId,
-              origin: "mcp",
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        })(),
-      );
-
-      if (diff.files.length === 0) {
-        return { content: [{ type: "text", text: "No changes in workspace." }] };
-      }
-
-      const reviewUrl = `${env.APP_URL.replace(/\/$/, "")}/workspaces/${workspace_id}`;
-
-      const header = [
-        `${diff.files.length} file(s) changed (+${diff.totalAdditions} -${diff.totalDeletions}) on ${diff.repo}`,
-        `Review diff UI: ${reviewUrl}`,
-        "",
-        diff.unifiedDiff,
-      ].join("\n");
-
-      return {
-        content: [{ type: "text", text: header }],
-      };
-    },
+      }),
   );
 
   return server;

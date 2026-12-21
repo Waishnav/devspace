@@ -5,11 +5,11 @@ import {
   type BashExecutionOutput,
 } from "@devspace/core";
 import { createDb, verifyRun } from "@devspace/db";
-import { createGitHubGateway } from "@devspace/github";
+import { createGitHubGateway, isPullRequestCreate, unsupportedGhForm } from "@devspace/github";
 import { and, count, eq, gte } from "drizzle-orm";
 import { Effect } from "effect";
 import type { WorkerEnv } from "./env.ts";
-import { logCostEvent } from "./telemetry.ts";
+import { logCostEvent, logRoutingEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 
 const SHELL_OPERATOR_PATTERN = /[|&;<>`\n]|\$\(/;
@@ -121,18 +121,38 @@ async function checkVerifyDailyQuota(env: WorkerEnv, organizationId: string): Pr
   return null;
 }
 
-/**
- * Executes standalone `devspace ...` and `gh ...` commands inside the stateless Worker
- * so network waits and 25s GitHub Actions polling incur zero Durable Object wall-clock duration.
- */
-export async function tryExecuteWorkerCommand(params: {
+interface WorkerCommandParams {
   readonly env: WorkerEnv;
   readonly principal: AuthenticatedPrincipal;
   readonly workspaceId: string;
   readonly stub: DurableObjectStub<WorkspaceDO>;
   readonly command: string;
   readonly operationId: string;
-}): Promise<BashExecutionOutput | null> {
+}
+
+export interface WorkerCommandOutput extends BashExecutionOutput {
+  /** What the command ran into, for the caller's routing telemetry. */
+  readonly signals: ReadonlyArray<CallSignal>;
+}
+
+/**
+ * Executes standalone `devspace ...` and `gh ...` commands inside the stateless Worker
+ * so network waits and 25s GitHub Actions polling incur zero Durable Object wall-clock duration.
+ */
+export async function tryExecuteWorkerCommand(params: WorkerCommandParams): Promise<WorkerCommandOutput | null> {
+  const signals: CallSignal[] = [];
+
+  const output = await executeWorkerCommand(params, (signal) => {
+    signals.push(signal);
+  });
+
+  return output === null ? null : { ...output, signals };
+}
+
+async function executeWorkerCommand(
+  params: WorkerCommandParams,
+  onSignal: (signal: CallSignal) => void,
+): Promise<BashExecutionOutput | null> {
   const tokens = parseStandaloneCommand(params.command);
 
   if (!tokens) {
@@ -146,18 +166,26 @@ export async function tryExecuteWorkerCommand(params: {
   }
 
   if (program === "gh") {
+    const metaRes = await params.stub.getMetadata(params.principal.organizationId);
+
+    if (!metaRes.ok) {
+      return { stdout: "", stderr: `${metaRes.error}\n`, exitCode: 1 };
+    }
+
+    const refusal = unsupportedGhForm(args, metaRes.metadata.repo);
+
+    if (refusal) {
+      onSignal({ kind: "unsupported", family: "gh", form: refusal.form });
+
+      return { stdout: "", stderr: `${refusal.message}\n`, exitCode: 1 };
+    }
+
     if (!params.principal.githubToken) {
       return {
         stdout: "",
         stderr: "gh requires an authenticated GitHub token on the DevSpace host.\n",
         exitCode: 1,
       };
-    }
-
-    const metaRes = await params.stub.getMetadata(params.principal.organizationId);
-
-    if (!metaRes.ok) {
-      return { stdout: "", stderr: `${metaRes.error}\n`, exitCode: 1 };
     }
 
     const gateway = createGitHubGateway(params.principal.githubToken);
@@ -173,6 +201,10 @@ export async function tryExecuteWorkerCommand(params: {
 
     if (exit._tag === "Failure") {
       return { stdout: "", stderr: `gh failed: ${String(exit.cause)}\n`, exitCode: 1 };
+    }
+
+    if (exit.value.exitCode === 0 && isPullRequestCreate(args)) {
+      onSignal({ kind: "pull_request" });
     }
 
     return exit.value;
@@ -208,6 +240,8 @@ export async function tryExecuteWorkerCommand(params: {
       exitCode: 1,
     };
   }
+
+  onSignal({ kind: "verify" });
 
   if (params.env.DEVSPACE_KILL_SWITCH === "true" || params.env.DEVSPACE_VERIFY_ENABLED === "false") {
     return {
@@ -252,6 +286,15 @@ export async function tryExecuteWorkerCommand(params: {
     }
 
     const run = polled.value;
+
+    logRoutingEvent({
+      event: "verify.finished",
+      organizationId: params.principal.organizationId,
+      workspaceId: params.workspaceId,
+      status: run.status,
+      resumed: true,
+      elapsedMs: Date.now() - startedAt,
+    });
 
     try {
       const db = createDb(params.env.DB);
@@ -311,6 +354,24 @@ export async function tryExecuteWorkerCommand(params: {
   const { metadata, diff, dirtyFiles } = payloadRes;
   const targetArg = args[1] && !args[1].startsWith("-") ? args[1] : "all";
   const shadowRef = `devspace/${metadata.workspaceId}`;
+
+  const finished = (status: string) =>
+    logRoutingEvent({
+      event: "verify.finished",
+      organizationId: params.principal.organizationId,
+      workspaceId: params.workspaceId,
+      status,
+      resumed: false,
+      elapsedMs: Date.now() - startedAt,
+    });
+
+  logRoutingEvent({
+    event: "verify.started",
+    organizationId: params.principal.organizationId,
+    workspaceId: params.workspaceId,
+    // A target name such as `typecheck`; anything else the model typed becomes a placeholder.
+    target: toLabel(targetArg),
+  });
   const currentFilesMap = new Map<string, string>();
 
   for (const file of dirtyFiles) {
@@ -330,6 +391,8 @@ export async function tryExecuteWorkerCommand(params: {
   );
 
   if (pushResult._tag === "Failure") {
+    finished("push_failed");
+
     return {
       stdout: "",
       stderr: `Failed to push shadow ref ${shadowRef}: ${String(pushResult.cause)}\n`,
@@ -349,6 +412,8 @@ export async function tryExecuteWorkerCommand(params: {
   );
 
   if (verifyResult._tag === "Failure") {
+    finished("dispatch_failed");
+
     return {
       stdout: "",
       stderr: `devspace verify dispatch failed: ${String(verifyResult.cause)}\n`,
@@ -358,6 +423,7 @@ export async function tryExecuteWorkerCommand(params: {
 
   const run = verifyResult.value;
   const now = new Date();
+  finished(run.status);
 
   try {
     const db = createDb(params.env.DB);
