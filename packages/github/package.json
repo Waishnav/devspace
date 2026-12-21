@@ -12,12 +12,17 @@
   },
   "dependencies": {
     "@devspace/core": "workspace:*",
+    "@noble/hashes": "^2.5.1",
     "effect": "catalog:",
     "octokit": "catalog:",
+    "tweetnacl": "^1.0.3",
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@types/libsodium-wrappers": "^0.8.2",
     "@types/node": "catalog:",
+    "libsodium-wrappers": "^0.8.4",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }
