@@ -126,6 +126,12 @@ describe("devspace-runner end to end", () => {
       { path: "src/gen.ts", change: "added", content: "gen\n" },
     ]);
 
+    // The report alone does not make the worktree synced; the edge's acknowledgement does.
+    const stale = ok(await server.request({ type: "handoff_ack", id: "h-ack-0", workspaceId: "ws-1", tree: "0".repeat(40) }), "handoff_ack");
+    expect(stale.released).toBe(false);
+    const ack = ok(await server.request({ type: "handoff_ack", id: "h-ack", workspaceId: "ws-1", tree: out.tree }), "handoff_ack");
+    expect(ack.released).toBe(true);
+
     // The connection is disposable: after a drop the runner reconnects and reports its worktrees.
     server.dropConnection();
     const again = await server.next((frame): frame is Extract<RunnerToServerFrame, { type: "hello" }> => frame.type === "hello");

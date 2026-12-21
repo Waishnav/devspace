@@ -1,5 +1,5 @@
 import { evictDurableObject, runDurableObjectAlarm } from "cloudflare:test";
-import { formatReadOutput } from "@devspace/core";
+import { formatReadOutput, MAX_WORKSPACE_FILE_BYTES } from "@devspace/core";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { WorkspaceOwner } from "../src/workspace-rpc.ts";
@@ -28,20 +28,39 @@ type Op =
   | { readonly kind: "codespaceDelete"; readonly path: Path }
   | { readonly kind: "codespaceRevert"; readonly path: Path }
   | { readonly kind: "stop"; readonly how: "clean" | "partial" | "failed" | "disconnected"; readonly path: Path }
-  | { readonly kind: "evict" };
+  | { readonly kind: "evict" }
+  /** A file the edge cannot take (over its per-file ceiling), reported by the runner as an ordinary change. */
+  | { readonly kind: "codespaceWriteHuge"; readonly path: Path }
+  /** The runner's pool makes room: it removes every worktree it believes the edge already holds. */
+  | { readonly kind: "prune" };
+
+const HUGE = "h".repeat(MAX_WORKSPACE_FILE_BYTES + 1);
 
 const pathArb = fc.constantFrom(...PATHS);
 const valueArb = fc.stringMatching(/^[a-z]{1,6}$/);
 
 const opArb: fc.Arbitrary<Op> = fc.oneof(
-  fc.record({ kind: fc.constant("edgeWrite" as const), path: pathArb, value: valueArb }),
-  fc.constant({ kind: "wake" as const }),
-  fc.record({ kind: fc.constant("codespaceWrite" as const), path: pathArb, value: valueArb }),
-  fc.record({ kind: fc.constant("codespaceDelete" as const), path: pathArb }),
-  fc.record({ kind: fc.constant("codespaceRevert" as const), path: pathArb }),
-  fc.record({ kind: fc.constant("stop" as const), how: fc.constantFrom("clean" as const, "partial" as const, "failed" as const, "disconnected" as const), path: pathArb }),
-  fc.constant({ kind: "evict" as const }),
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("edgeWrite" as const), path: pathArb, value: valueArb }) },
+  { weight: 3, arbitrary: fc.constant({ kind: "wake" as const }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("codespaceWrite" as const), path: pathArb, value: valueArb }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant("codespaceDelete" as const), path: pathArb }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant("codespaceRevert" as const), path: pathArb }) },
+  {
+    weight: 3,
+    arbitrary: fc.record({ kind: fc.constant("stop" as const), how: fc.constantFrom("clean" as const, "partial" as const, "failed" as const, "disconnected" as const), path: pathArb }),
+  },
+  { weight: 1, arbitrary: fc.constant({ kind: "evict" as const }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("codespaceWriteHuge" as const), path: pathArb }) },
+  { weight: 2, arbitrary: fc.constant({ kind: "prune" as const }) },
 );
+
+// Counterexamples found against the contract where reporting alone made a worktree synced.
+const KNOWN_COUNTEREXAMPLES: Op[][] = [
+  // The edge refuses a reported file; the runner counted the report as synced and pruned the only copy.
+  [{ kind: "wake" }, { kind: "codespaceWriteHuge", path: "src/a.ts" }, { kind: "stop", how: "clean", path: "src/b.ts" }, { kind: "prune" }],
+  // A freshly handed-in worktree counted as synced and was pruned while the Codespace owned it.
+  [{ kind: "wake" }, { kind: "prune" }, { kind: "codespaceWrite", path: "src/b.ts", value: "c" }],
+];
 
 let run = 0;
 
@@ -78,6 +97,8 @@ describe("ownership model", () => {
         let owner: WorkspaceOwner = "edge";
         let awake = false;
         const truth = new Map<string, string | null>(PATHS.map((path) => [path, BASE_FILES[path] ?? null]));
+        // What the edge confirmed at the last clean sync-back, until the next wake.
+        let acknowledged: Map<string, string | null> | null = null;
 
         const runnerAccepts = async (): Promise<boolean> => {
           const status = await stub.getRunnerStatus();
@@ -110,6 +131,7 @@ describe("ownership model", () => {
               const handed = await stub.handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId });
               expect(handed.ok, handed.ok ? "" : handed.error).toBe(true);
               owner = "codespace";
+              acknowledged = null;
               break;
             }
             case "codespaceWrite": {
@@ -118,6 +140,28 @@ describe("ownership model", () => {
 
               if (result.ok) {
                 truth.set(op.path, op.value);
+              }
+
+              break;
+            }
+            case "codespaceWriteHuge": {
+              if (owner !== "edge" && awake && runner.worktrees.has(workspaceId)) {
+                runner.write(workspaceId, op.path, HUGE);
+                truth.set(op.path, HUGE);
+              }
+
+              break;
+            }
+            case "prune": {
+              for (const removed of runner.prune()) {
+                // Law: the runner only removes a worktree the edge took back, holding exactly what
+                // the edge acknowledged. Edge edits made since then supersede it; nothing else may.
+                expect(owner, "pruned while the Codespace owns the files").toBe("edge");
+                expect(acknowledged, "pruned without an acknowledged sync-back").not.toBeNull();
+
+                for (const path of PATHS) {
+                  expect(removed.files.get(path) ?? null, `pruned ${path}`).toBe(acknowledged?.get(path) ?? null);
+                }
               }
 
               break;
@@ -153,6 +197,11 @@ describe("ownership model", () => {
                 lossy = worktree !== undefined && worktree.baseline.get(op.path) !== worktree.files.get(op.path);
               }
 
+              // The edge refuses anything over its per-file ceiling, whatever the runner reported.
+              if (worktree && [...worktree.files].some(([path, content]) => content.length > MAX_WORKSPACE_FILE_BYTES && worktree.baseline.get(path) !== content)) {
+                lossy = true;
+              }
+
               await runDurableObjectAlarm(stub);
               runner.failHandoffOut = false;
               runner.skipPaths.clear();
@@ -161,6 +210,7 @@ describe("ownership model", () => {
 
               if (owner !== "edge") {
                 owner = lossy ? "needs_wake" : "edge";
+                acknowledged = lossy ? null : new Map(truth);
               }
 
               break;
@@ -192,7 +242,7 @@ describe("ownership model", () => {
           }
         }
       }),
-      { numRuns: 30, endOnFailure: true },
+      { numRuns: 40, endOnFailure: true, examples: KNOWN_COUNTEREXAMPLES.map((ops) => [ops]) },
     );
   }, 600_000);
 });

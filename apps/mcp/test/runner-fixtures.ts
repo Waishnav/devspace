@@ -233,9 +233,25 @@ interface Worktree {
   baseSha: string;
   baseline: Files;
   files: Files;
-  /** What the edge is known to hold: the baseline or the last complete handoff_out. */
+  /** What the edge is known to hold: the baseline or the last acknowledged handoff_out. */
   synced: Files;
+  /** The edge acknowledged taking the workspace back; only then may the pool remove it. */
+  released: boolean;
+  /** The last complete report, waiting for its acknowledgement. */
+  reported: { readonly tree: string; readonly files: Files } | null;
   lastUsedAt: number;
+}
+
+/** A stable identifier for exact content, standing in for the runner's git tree hash. */
+function treeOf(files: Files): string {
+  const text = JSON.stringify([...files].sort(([left], [right]) => (left < right ? -1 : 1)));
+  let hash = 0x811c9dc5;
+
+  for (let index = 0; index < text.length; index += 1) {
+    hash = Math.imul(hash ^ text.charCodeAt(index), 0x01000193) >>> 0;
+  }
+
+  return `${hash.toString(16).padStart(8, "0")}${text.length.toString(16).padStart(8, "0")}`;
 }
 
 interface FakeExec {
@@ -346,6 +362,25 @@ export class FakeRunner {
     this.execs = new Map();
   }
 
+  /**
+   * The pool making room (LRU): every worktree the runner counts as synced and not busy
+   * is removed from disk. Returns what was removed, with its content at that moment.
+   */
+  prune(): Array<{ readonly workspaceId: string; readonly files: ReadonlyMap<string, string> }> {
+    const removed: Array<{ workspaceId: string; files: ReadonlyMap<string, string> }> = [];
+
+    for (const [workspaceId, worktree] of this.worktrees) {
+      const busy = [...this.execs.values()].some((exec) => exec.workspaceId === workspaceId && !exec.result);
+
+      if (!busy && worktree.released && sameFiles(worktree.files, worktree.synced)) {
+        removed.push({ workspaceId, files: new Map(worktree.files) });
+        this.worktrees.delete(workspaceId);
+      }
+    }
+
+    return removed;
+  }
+
   /** An agent command edits the worktree directly. */
   write(workspaceId: string, path: string, content: string | null): void {
     const worktree = this.worktrees.get(workspaceId);
@@ -425,6 +460,8 @@ export class FakeRunner {
           baseline: new Map(target),
           files: new Map(target),
           synced: new Map(target),
+          released: false,
+          reported: null,
           lastUsedAt: Date.now(),
         });
         const answer = () => this.reply(frame.id, { kind: "handoff_in", workspaceId: frame.workspaceId, created: !existing, applied: frame.files.length });
@@ -475,9 +512,9 @@ export class FakeRunner {
           }
         }
 
-        if (skipped.length === 0) {
-          worktree.synced = new Map(worktree.files);
-        }
+        // Reporting moves nothing; only a matching handoff_ack does.
+        const tree = treeOf(worktree.files);
+        worktree.reported = skipped.length === 0 ? { tree, files: new Map(worktree.files) } : null;
 
         this.reply(frame.id, {
           kind: "handoff_out",
@@ -486,7 +523,22 @@ export class FakeRunner {
           files,
           skipped,
           totalBytes: files.reduce((sum, file) => sum + (file.content?.length ?? 0), 0),
+          tree,
         });
+
+        return;
+      }
+      case "handoff_ack": {
+        const worktree = this.worktrees.get(frame.workspaceId);
+        const released = worktree?.reported?.tree === frame.tree;
+
+        if (worktree?.reported && released) {
+          worktree.synced = worktree.reported.files;
+          worktree.released = true;
+          worktree.reported = null;
+        }
+
+        this.reply(frame.id, { kind: "handoff_ack", workspaceId: frame.workspaceId, released });
 
         return;
       }

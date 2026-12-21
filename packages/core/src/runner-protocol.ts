@@ -158,6 +158,19 @@ export const HandoffOutFrame = z.object({
   workspaceId: WorkspaceId,
 });
 
+/**
+ * The edge took back everything a complete `handoff_out` reported. `tree` echoes that
+ * report's tree, so a change made after the report is never counted as synced. Until
+ * a matching acknowledgement arrives the worktree stays unsynced: never pruned, and a
+ * later `handoff_in` over changed content is refused with `unsynced_changes`.
+ */
+export const HandoffAckFrame = z.object({
+  type: z.literal("handoff_ack"),
+  id: RequestId,
+  workspaceId: WorkspaceId,
+  tree: z.string().min(1).max(128),
+});
+
 export const ShutdownFrame = z.object({
   type: z.literal("shutdown"),
   reason: z.string().max(500).optional(),
@@ -276,6 +289,14 @@ export const RunnerResultBody = z.discriminatedUnion("kind", [
     /** Changes that exist but were not carried; the edge must treat the workspace as not synced. */
     skipped: z.array(SkippedFile),
     totalBytes: z.number().int().min(0),
+    /** Identifies exactly the content reported; echoed by `handoff_ack`. */
+    tree: z.string().min(1).max(128),
+  }),
+  z.object({
+    kind: z.literal("handoff_ack"),
+    workspaceId: WorkspaceId,
+    /** False when `tree` is not the last complete report (stale, partial, or superseded). */
+    released: z.boolean(),
   }),
 ]);
 
@@ -322,6 +343,7 @@ export const ServerToRunnerFrame = z.discriminatedUnion("type", [
   ExecRequestFrame,
   CancelFrame,
   HandoffOutFrame,
+  HandoffAckFrame,
   ShutdownFrame,
   PingFrame,
   PongFrame,

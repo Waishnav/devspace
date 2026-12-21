@@ -16,8 +16,15 @@ const WorktreeState = z.object({
   baseSha: z.string(),
   /** Tree hash of the worktree right after `handoff_in`: what `handoff_out` diffs against. */
   baselineTree: z.string(),
-  /** Tree hash the edge is known to hold: the baseline, or the last complete `handoff_out`. */
+  /** Tree hash the edge is known to hold: the baseline, or the last `handoff_out` the edge acknowledged. */
   syncedTree: z.string(),
+  /**
+   * True only after the edge acknowledged taking everything back (`handoff_ack`): the
+   * Codespace no longer owns the workspace. Only then may the pool remove the worktree.
+   */
+  released: z.boolean().default(false),
+  /** Tree of the last complete `handoff_out`, waiting for the edge's acknowledgement. */
+  reportedTree: z.string().nullable().default(null),
   /** Paths the edge sent at the last handoff_in; tracked whatever .gitignore says. */
   edgePaths: z.array(z.string()),
   lastUsedAt: z.number(),
@@ -34,6 +41,7 @@ type PoolStateFile = z.infer<typeof PoolStateFile>;
 
 export interface HandoffOutResult {
   readonly baseSha: string;
+  readonly tree: string;
   readonly files: HandoffOutFile[];
   readonly skipped: SkippedFile[];
   readonly totalBytes: number;
@@ -218,6 +226,9 @@ export class WorktreePool {
         baseSha: input.baseSha,
         baselineTree,
         syncedTree: baselineTree,
+        // The Codespace owns the workspace from here until the edge acknowledges a sync-back.
+        released: false,
+        reportedTree: null,
         edgePaths,
         lastUsedAt: this.now(),
       };
@@ -238,21 +249,42 @@ export class WorktreePool {
 
       const captured = await captureChanges({ ...this.snapshotInput(workspaceId, entry.edgePaths), worktree }, entry.baselineTree);
 
-      // Only a complete handoff moves the synced marker; a partial one leaves
-      // the worktree unprunable so the skipped changes survive.
+      // Reporting moves nothing: "synced" is what the edge confirms with handoff_ack,
+      // for exactly this tree. A partial report can never be acknowledged.
       this.state[workspaceId] = {
         ...entry,
         lastUsedAt: this.now(),
-        syncedTree: captured.skipped.length === 0 ? captured.tree : entry.syncedTree,
+        reportedTree: captured.skipped.length === 0 ? captured.tree : null,
       };
       await this.save();
 
       return {
         baseSha: entry.baseSha,
+        tree: captured.tree,
         files: captured.files,
         skipped: captured.skipped,
         totalBytes: captured.totalBytes,
       };
+    });
+  }
+
+  /**
+   * The edge confirms it now holds everything the report for `tree` carried. Only the
+   * last complete report can be acknowledged; content changed since stays unsynced,
+   * because `isSynced` compares the worktree as it is now with `tree`.
+   */
+  async acknowledge(workspaceId: string, tree: string): Promise<boolean> {
+    return this.withWorkspace(workspaceId, async () => {
+      const entry = this.state[workspaceId];
+
+      if (!entry || entry.reportedTree === null || entry.reportedTree !== tree) {
+        return false;
+      }
+
+      this.state[workspaceId] = { ...entry, syncedTree: tree, released: true, reportedTree: null };
+      await this.save();
+
+      return true;
     });
   }
 
@@ -289,7 +321,8 @@ export class WorktreePool {
       // Checked and removed under the victim's own lock, so no handoff or
       // write can slip in between "synced" and "gone".
       const removed = await this.withWorkspace(id, async () => {
-        if (this.isBusy(id) || !(await this.isSynced(id).catch(() => false))) {
+        // Only a worktree the edge took back, unchanged since, may go.
+        if (this.isBusy(id) || this.state[id]?.released !== true || !(await this.isSynced(id).catch(() => false))) {
           return false;
         }
 

@@ -794,10 +794,9 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
         }
 
         mode = "resume";
-      } else if (worktree && !worktree.handedOut && !prepared.edgeChangedSinceSync && prepared.ownership.syncedVersion !== null) {
-        // Nothing changed on the edge since the last sync-back, and the worktree moved on: keep the worktree.
-        mode = "resume";
       } else {
+        // The edge owns it: always offer its files. The runner, which knows its disk, refuses
+        // with unsynced_changes if the worktree holds work the edge never acknowledged.
         if (prepared.files.length > MAX_HANDOFF_FILES || prepared.totalBytes > MAX_HANDOFF_BYTES) {
           return fail(413, `The workspace's changes exceed the handoff ceiling (${MAX_HANDOFF_FILES} files, ${MAX_HANDOFF_BYTES} bytes).`);
         }
@@ -903,6 +902,13 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
 
     if (applied.ok && applied.ownership.owner === "edge") {
       this.deleteOwnedRow(row.workspace_id);
+      // Only now, with the edge holding everything this report carried, may the runner count
+      // the worktree as synced. A lost acknowledgement only leaves it unsynced (never pruned).
+      const ack = await this.request({ type: "handoff_ack", id: crypto.randomUUID(), workspaceId: row.workspace_id, tree: body.tree }, ACK_TIMEOUT_MS);
+
+      if (!ack.ok || ack.body.kind !== "handoff_ack" || !ack.body.released) {
+        logCostEvent({ event: "runner.handoff_ack.not_released", objectId: this.ctx.id.toString(), organizationId: row.organization_id, origin: "rpc", terminalReason: ack.ok ? "stale_tree" : ack.error.code });
+      }
 
       return { outcome: "edge", applied: applied.applied, skipped: [] };
     }

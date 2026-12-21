@@ -1,4 +1,5 @@
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { MAX_WORKSPACE_FILE_BYTES } from "@devspace/core";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { RepoRunnerDO } from "../src/repo-runner-do.ts";
 import {
@@ -349,6 +350,44 @@ describe("RepoRunnerDO idle alarm", () => {
     const ownership = await workspaceStub(ORG, "ws_busy").getOwnership(ORG);
     expect(ownership.ok && ownership.ownership.owner).toBe("needs_wake");
     expect(github.codespaces.get(codespaceName)?.codespace.state).toBe("Shutdown");
+  });
+});
+
+describe("synced is something the edge confirms", () => {
+  it("never lets the runner prune a worktree holding a change the edge refused", async () => {
+    const { user, stub, runner, codespaceName } = await startedRunner("user_ack", 113);
+    await handIn(user, "ws_ack");
+    const huge = "h".repeat(MAX_WORKSPACE_FILE_BYTES + 1);
+    // The runner reports this as an ordinary change; the edge's own ceiling refuses it.
+    runner.write("ws_ack", "src/huge.ts", huge);
+    runner.write("ws_ack", "src/a.ts", "small change\n");
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const ownership = await workspaceStub(ORG, "ws_ack").getOwnership(ORG);
+    expect(ownership.ok && ownership.ownership.owner).toBe("needs_wake");
+
+    // Pool pressure: the runner removes whatever it believes the edge holds.
+    expect(runner.prune().map((entry) => entry.workspaceId)).toEqual([]);
+    expect(runner.read("ws_ack", "src/huge.ts")).toBe(huge);
+
+    // Wake, shrink the file, stop: now the edge takes everything and acknowledges it.
+    github.setState(codespaceName, "Available");
+    expect(await runner.connect()).toBe(101);
+    await waitConnected(stub);
+    expect((await stub.handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId: "ws_ack" })).ok).toBe(true);
+    runner.write("ws_ack", "src/huge.ts", "small now\n");
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    const after = await workspaceStub(ORG, "ws_ack").getOwnership(ORG);
+    expect(after.ok && after.ownership.owner).toBe("edge");
+    expect(runner.prune().map((entry) => entry.workspaceId)).toEqual(["ws_ack"]);
+  });
+
+  it("does not let the runner prune a worktree the Codespace owns, even unchanged", async () => {
+    const { user, runner } = await startedRunner("user_owned_prune", 114);
+    await handIn(user, "ws_owned");
+
+    expect(runner.prune()).toEqual([]);
   });
 });
 

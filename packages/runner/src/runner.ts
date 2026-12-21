@@ -313,6 +313,13 @@ export class Runner {
 
           return { kind: "handoff_out", workspaceId: frame.workspaceId, ...result };
         });
+      case "handoff_ack":
+        return this.respond(frame.id, async () => {
+          const released = await pool.acknowledge(frame.workspaceId, frame.tree);
+          this.options.logger.info("runner.handoff_ack", { workspaceId: frame.workspaceId, released });
+
+          return { kind: "handoff_ack", workspaceId: frame.workspaceId, released };
+        });
       case "file_op":
         return this.respond(frame.id, async () => {
           const worktree = pool.require(frame.workspaceId);
