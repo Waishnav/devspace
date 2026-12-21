@@ -10,7 +10,7 @@ describe("Codespace kill switch", () => {
     github.install();
     const user = await seedUser(github, "user_killed", 401);
     const stub = runnerStub(user.userId, REPO);
-    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" };
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" };
 
     const results = await Promise.all([stub.ensureStarted(input), stub.ensureStarted(input), stub.rebuild({ ...input })]);
 

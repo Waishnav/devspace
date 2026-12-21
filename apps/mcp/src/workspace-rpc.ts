@@ -6,7 +6,7 @@ import type {
 } from "@devspace/core";
 import type { CallSignal } from "./telemetry.ts";
 
-export type RpcErrorStatus = 400 | 403 | 404 | 409 | 413 | 429 | 500 | 503;
+export type RpcErrorStatus = 400 | 403 | 404 | 409 | 413 | 428 | 429 | 500 | 503;
 
 export interface RpcErrorResult {
   readonly ok: false;

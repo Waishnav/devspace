@@ -161,23 +161,9 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
 
     await registerRepoRunnerRow(c.env, principal.organizationId, principal.userId, repo, settings.codespaceMachine);
     const runner = runnerStubFor(c.env, principal.userId, repo);
-    const status = await runner.getRunnerStatus();
-    // Used only if a Codespace has to be created, which goes through the bootstrap branch below.
-    let ref = auth.defaultBranch;
-    let devcontainerPath: string | undefined;
 
-    if (status.codespaceName === null) {
-      const bootstrap = await ensureBootstrapRef(c.env, principal.githubToken, repo);
-
-      if (!bootstrap.ok) {
-        return c.json({ error: bootstrap.error }, 502);
-      }
-
-      ref = bootstrap.ref;
-      devcontainerPath = bootstrap.devcontainerPath;
-    }
-
-    // A start asked for while GitHub is still stopping it becomes a start once the stop finishes.
+    // A start asked for while GitHub is still stopping it becomes a start once the stop finishes;
+    // the bootstrap branch is prepared only if a Codespace has to be created.
     const started = await startWithin(
       runner,
       {
@@ -185,14 +171,14 @@ export function registerCodespaceRoutes(app: Hono<{ Bindings: WorkerEnv }>, reso
         userId: principal.userId,
         repo,
         githubToken: principal.githubToken,
-        ref,
-        devcontainerPath,
+        ref: auth.defaultBranch,
         machine: settings.codespaceMachine,
         idleMinutes: settings.codespaceIdleMinutes,
         retentionDays: settings.codespaceRetentionDays,
         dailyHoursCap: settings.codespaceDailyHoursCap,
       },
       Date.now() + CALL_WAIT_MS,
+      () => ensureBootstrapRef(c.env, principal.githubToken, repo),
     );
 
     if (!started.ok) {

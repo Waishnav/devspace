@@ -19,6 +19,7 @@ import { and, eq } from "drizzle-orm";
 import { codespacesPort, runGitHub } from "./codespaces-port.ts";
 import type { WorkerEnv } from "./env.ts";
 import {
+  BOOTSTRAP_REQUIRED_STATUS,
   DEVSPACE_CODESPACE_DISPLAY_NAME,
   RUNNER_CONNECT_HEADERS,
   type CancelExecRpcInput,
@@ -1138,6 +1139,11 @@ export class RepoRunnerDO extends DurableObject<WorkerEnv> {
       this.updateState({ codespaceName: adoptable.name, lifecycle: "starting" });
 
       return this.startKnown(client, adoptable);
+    }
+
+    // Only the caller can prepare the devcontainer (a GitHub write it makes once, not per wake).
+    if (input.devcontainerPath === undefined) {
+      return fail(BOOTSTRAP_REQUIRED_STATUS, "A Codespace has to be created; pass the DevSpace devcontainer to create it with.");
     }
 
     const createInput: CreateRepoCodespaceInput = {

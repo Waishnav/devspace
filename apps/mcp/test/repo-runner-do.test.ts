@@ -27,7 +27,7 @@ beforeEach(() => {
 async function startedRunner(userId: string, githubId: number) {
   const user = await seedUser(github, userId, githubId);
   const stub = runnerStub(user.userId, REPO);
-  const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+  const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" });
 
   if (!started.ok) {
     throw new Error(started.error);
@@ -56,7 +56,7 @@ describe("RepoRunnerDO single flight", () => {
   it("creates at most one Codespace for any number of concurrent ensureStarted calls, and finds it again after eviction", async () => {
     const user = await seedUser(github, "user_sf", 101);
     const stub = runnerStub(user.userId, REPO);
-    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" };
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" };
 
     const results = await Promise.all(Array.from({ length: 12 }, () => stub.ensureStarted(input)));
 
@@ -81,13 +81,13 @@ describe("RepoRunnerDO single flight", () => {
     const { user, stub, codespaceName } = await startedRunner("user_start", 102);
 
     expect((await stub.getRunnerStatus()).lifecycle).toBe("running");
-    const again = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+    const again = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" });
     expect(again.ok && again.status).toBe("running");
 
     github.setState(codespaceName, "Shutdown");
     await stub.stopNow({ userId: user.userId, repo: REPO, githubToken: user.appToken });
     github.setState(codespaceName, "Shutdown");
-    const restarted = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+    const restarted = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" });
 
     expect(restarted.ok && restarted.status).toBe("starting");
     expect(github.live(REPO).map((codespace) => [codespace.name, codespace.state])).toEqual([[codespaceName, "Starting"]]);

@@ -14,8 +14,8 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { WorkerEnv } from "./env.ts";
 import { getRepoSettings, repoKey } from "./repo-settings.ts";
 import type { RepoRunnerDO } from "./repo-runner-do.ts";
-import { buildRepoRunnerKey, type EnsureStartedRpcInput, type EnsureStartedRpcResult, type ExecRpcResult, type RunnerStatus } from "./repo-runner-rpc.ts";
-import { ensureBootstrapRef } from "./runner-bootstrap.ts";
+import { BOOTSTRAP_REQUIRED_STATUS, buildRepoRunnerKey, type EnsureStartedRpcInput, type EnsureStartedRpcResult, type ExecRpcResult, type RunnerStatus } from "./repo-runner-rpc.ts";
+import { ensureBootstrapRef, type BootstrapRefResult } from "./runner-bootstrap.ts";
 import { logCostEvent } from "./telemetry.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 import { buildWorkspaceDoName, type WorkspaceOwner, type WorkspaceOwnership } from "./workspace-rpc.ts";
@@ -200,8 +200,25 @@ const STILL_STOPPING = (name: string) =>
  * ensureStarted, asked again while GitHub is still stopping the Codespace (a start is refused
  * until it is Shutdown), so a start requested during a stop becomes a start within the deadline.
  */
-export async function startWithin(runner: DurableObjectStub<RepoRunnerDO>, input: EnsureStartedRpcInput, deadline: number): Promise<EnsureStartedRpcResult> {
+export async function startWithin(
+  runner: DurableObjectStub<RepoRunnerDO>,
+  input: EnsureStartedRpcInput,
+  deadline: number,
+  prepareBootstrap: () => Promise<BootstrapRefResult>,
+): Promise<EnsureStartedRpcResult> {
   let started = await runner.ensureStarted(input);
+
+  // A Codespace has to be created: only now is DevSpace's bootstrap branch worth its GitHub writes.
+  if (!started.ok && started.status === BOOTSTRAP_REQUIRED_STATUS) {
+    const bootstrap = await prepareBootstrap();
+
+    if (!bootstrap.ok) {
+      return { ok: false, status: 503, error: `Could not prepare a Codespace for ${input.repo}: ${bootstrap.error}` };
+    }
+
+    input = { ...input, ref: bootstrap.ref, devcontainerPath: bootstrap.devcontainerPath };
+    started = await runner.ensureStarted(input);
+  }
 
   for (let attempt = 0; started.ok && started.status === "stopping" && Date.now() < deadline; attempt += 1) {
     await sleep(Math.min(1000 + 500 * attempt, Math.max(0, deadline - Date.now())));
@@ -251,20 +268,7 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
   if (!status.connected) {
     const settings = await loadComputeSettings(env, options.organizationId, metadata.repo);
     await registerRepoRunnerRow(env, options.organizationId, metadata.userId, metadata.repo, settings.codespaceMachine);
-    let ref = metadata.baseRef;
-    let devcontainerPath: string | undefined;
-
-    // Only a Codespace that has to be created needs the bootstrap branch.
-    if (status.codespaceName === null) {
-      const bootstrap = await ensureBootstrapRef(env, principal.githubToken, metadata.repo);
-
-      if (!bootstrap.ok) {
-        return refused(`Could not prepare a Codespace for ${metadata.repo}: ${bootstrap.error}`);
-      }
-
-      ref = bootstrap.ref;
-      devcontainerPath = bootstrap.devcontainerPath;
-    }
+    const githubToken = principal.githubToken;
 
     const started = await startWithin(
       runner,
@@ -272,15 +276,15 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
         operationId: `op_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
         userId: metadata.userId,
         repo: metadata.repo,
-        githubToken: principal.githubToken,
-        ref,
-        devcontainerPath,
+        githubToken,
+        ref: metadata.baseRef,
         machine: settings.codespaceMachine,
         idleMinutes: settings.codespaceIdleMinutes,
         retentionDays: settings.codespaceRetentionDays,
         dailyHoursCap: settings.codespaceDailyHoursCap,
       },
       options.deadline,
+      () => ensureBootstrapRef(env, githubToken, metadata.repo),
     );
 
     if (!started.ok) {

@@ -420,7 +420,7 @@ describe("daily hours cap", () => {
         });
 
         const before = wakes;
-        const result = await stub.ensureStarted({ operationId: "op_cap", userId: USER, repo, githubToken: "ghu_test_token", ref: "main", dailyHoursCap: capHours });
+        const result = await stub.ensureStarted({ operationId: "op_cap", userId: USER, repo, githubToken: "ghu_test_token", ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json", dailyHoursCap: capHours });
         const refused = usedSeconds >= capHours * 3600;
 
         expect(result.ok).toBe(!refused);
@@ -489,6 +489,8 @@ describe("what the model is told", () => {
     const next = await boot.during(() => callTool("bash", { workspace_id: workspaceId, command: "write c.txt after" }));
     expect(next.text).toContain("deleted outside DevSpace");
     expect(next.text).toContain("Last sync from it: never");
+    // The replacement is created with DevSpace's devcontainer, or no runner could ever start in it.
+    expect(github.live(repo).map((codespace) => codespace.devcontainerPath)).toEqual([".devcontainer/devspace/devcontainer.json"]);
     const after = await boot.during(() => callTool("read", { workspace_id: workspaceId, path: "c.txt" }));
     expect(after.text).not.toContain("deleted outside DevSpace");
     expect(after.text).toContain("| after");

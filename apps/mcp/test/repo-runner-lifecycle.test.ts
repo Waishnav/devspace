@@ -29,7 +29,7 @@ beforeEach(() => {
 async function startedRunner(userId: string, githubId: number) {
   const user = await seedUser(github, userId, githubId);
   const stub = runnerStub(user.userId, REPO);
-  const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+  const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" });
 
   if (!started.ok) {
     throw new Error(started.error);
@@ -63,7 +63,7 @@ describe("identity before anything destructive, and one lifecycle at a time", ()
     const { user, stub, codespaceName } = await startedRunner("user_id_check", 501);
     const attacker = { userId: "attacker_user", repo: REPO, githubToken: user.appToken };
 
-    const rebuilt = await stub.rebuild({ ...attacker, operationId: "op", ref: "main", force: true });
+    const rebuilt = await stub.rebuild({ ...attacker, operationId: "op", ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json", force: true });
     const destroyed = await stub.destroyCodespace({ ...attacker, force: true });
     const stopped = await stub.stopNow(attacker);
 
@@ -78,7 +78,7 @@ describe("identity before anything destructive, and one lifecycle at a time", ()
   it("never leaves two Codespaces when rebuild races ensureStarted", async () => {
     const user = await seedUser(github, "user_rebuild_race", 502);
     const stub = runnerStub(user.userId, REPO);
-    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" };
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" };
     await stub.ensureStarted(input);
 
     await Promise.all([
@@ -444,7 +444,7 @@ describe("idle alarm while booting", () => {
     const user = await seedUser(github, "user_boot", 131);
     const stub = runnerStub(user.userId, REPO);
     // A 1-minute idle setting: shorter than a Codespace takes to boot.
-    const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", idleMinutes: 1 });
+    const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json", idleMinutes: 1 });
     expect(started.ok && started.status).toBe("starting");
 
     // The idle deadline passes while it is still booting: it keeps booting.
@@ -489,7 +489,7 @@ describe("a Codespace nobody can reach", () => {
   it("is stopped once it has been up without a runner past the window, the caller is told, and retries never move its idle deadline", async () => {
     const user = await seedUser(github, "user_unreachable", 151);
     const stub = runnerStub(user.userId, REPO);
-    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", idleMinutes: 5 };
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json", idleMinutes: 5 };
     const first = await stub.ensureStarted(input);
     const name = first.ok ? first.codespaceName : "";
     // Up, but its runner never dials in.
@@ -524,7 +524,7 @@ describe("a start while GitHub is still stopping the Codespace", () => {
   it("starts nothing and claims no boot, and the next request once it is Shutdown starts it", async () => {
     const user = await seedUser(github, "user_stopping", 152);
     const stub = runnerStub(user.userId, REPO);
-    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" };
+    const input = { operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" };
     const first = await stub.ensureStarted(input);
     const name = first.ok ? first.codespaceName : "";
     github.setState(name, "ShuttingDown");

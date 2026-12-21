@@ -12,7 +12,7 @@ describe("RepoRunnerDO without autonomous jobs", () => {
     github.install();
     const user = await seedUser(github, "user_noalarm", 301);
     const stub = runnerStub(user.userId, REPO);
-    const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+    const started = await stub.ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main", devcontainerPath: ".devcontainer/devspace/devcontainer.json" });
     expect(started.ok).toBe(true);
     const runner = new FakeRunner(started.ok ? started.codespaceName : "", REPO, user.codespaceToken);
     expect(await runner.connect()).toBe(101);

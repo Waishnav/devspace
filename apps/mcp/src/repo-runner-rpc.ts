@@ -51,6 +51,13 @@ export type EnsureStartedRpcResult =
     }
   | RpcErrorResult;
 
+/**
+ * ensureStarted's answer when a Codespace has to be created and the input named no devcontainer:
+ * a Codespace without DevSpace's devcontainer never starts a runner. Prepare the bootstrap branch
+ * (runner-bootstrap.ts) and ask again.
+ */
+export const BOOTSTRAP_REQUIRED_STATUS = 428;
+
 export type CodespaceLifecycle = "none" | "starting" | "running" | "stopped";
 
 export interface RunnerStatus {
