@@ -41,6 +41,13 @@ async function startedRunner(userId: string, githubId: number) {
   return { user, stub, runner, codespaceName: started.codespaceName };
 }
 
+/** The next command after a stop: DevSpace starts the Codespace again, and only then may its runner reconnect. */
+async function wakeAgain(user: TestUser, codespaceName: string): Promise<void> {
+  const started = await runnerStub(user.userId, REPO).ensureStarted({ operationId: "op", userId: user.userId, repo: REPO, githubToken: user.appToken, ref: "main" });
+  expect(started.ok && started.status).toBe("starting");
+  github.setState(codespaceName, "Available");
+}
+
 async function handIn(user: TestUser, workspaceId: string) {
   await seedWorkspace(ORG, workspaceId, user.userId, REPO);
   const result = await runnerStub(user.userId, REPO).handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId });
@@ -110,18 +117,18 @@ describe("RepoRunnerDO handoff and commands", () => {
     expect(!refused.ok && refused.status).toBe(409);
     expect((await edge.execBash({ organizationId: ORG, command: "echo x > y.txt" })).ok).toBe(false);
 
-    const read = await stub.fileOp({ organizationId: ORG, workspaceId: "ws_hand", operation: { op: "read", path: "src/a.ts" } });
+    const read = await stub.fileOp({ organizationId: ORG, userId: user.userId, workspaceId: "ws_hand", operation: { op: "read", path: "src/a.ts" } });
     expect(read.ok && read.body.kind === "read" && read.body.content).toBe("export const a = 'edge';\n");
 
-    const ran = await stub.exec({ organizationId: ORG, workspaceId: "ws_hand", command: "write src/b.ts from-codespace", waitMs: 5000 });
+    const ran = await stub.exec({ organizationId: ORG, userId: user.userId, workspaceId: "ws_hand", command: "write src/b.ts from-codespace", waitMs: 5000 });
     expect(ran.ok && ran.status).toBe("finished");
     expect(ran.ok && ran.output).toContain("ran: write src/b.ts");
 
     // Another organization never reaches this workspace through the runner.
-    const foreign = await stub.fileOp({ organizationId: "org_other", workspaceId: "ws_hand", operation: { op: "read", path: "src/a.ts" } });
+    const foreign = await stub.fileOp({ organizationId: "org_other", userId: user.userId, workspaceId: "ws_hand", operation: { op: "read", path: "src/a.ts" } });
     expect(!foreign.ok && foreign.status).toBe(403);
 
-    const out = await stub.handoffOut({ organizationId: ORG, workspaceId: "ws_hand" });
+    const out = await stub.handoffOut({ organizationId: ORG, userId: user.userId, workspaceId: "ws_hand" });
     expect(out.ok && out.ownership).toBe("edge");
     const back = await edge.readFile({ organizationId: ORG, path: "src/b.ts" });
     expect(back.ok && back.content).toContain("from-codespace");
@@ -156,7 +163,7 @@ describe("RepoRunnerDO handoff and commands", () => {
     expect(partial.ok && partial.content).toContain("carried then reverted");
 
     runner.skipPaths.clear();
-    github.setState(codespaceName, "Available");
+    await wakeAgain(user, codespaceName);
     expect(await runner.connect()).toBe(101);
     await waitConnected(stub);
     const resumed = await stub.handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId: "ws_revert" });
@@ -178,7 +185,7 @@ describe("RepoRunnerDO handoff and commands", () => {
       state.storage.sql.exec("UPDATE runner_meta SET value = ? WHERE key = 'state'", JSON.stringify(parsed));
     });
 
-    const refused = await stub.exec({ organizationId: ORG, workspaceId: "ws_rate", command: "echo hi" });
+    const refused = await stub.exec({ organizationId: ORG, userId: user.userId, workspaceId: "ws_rate", command: "echo hi" });
     expect(!refused.ok && refused.status).toBe(429);
   });
 });
@@ -188,7 +195,7 @@ describe("RepoRunnerDO hibernation", () => {
     const { user, stub, runner } = await startedRunner("user_hib", 105);
     await handIn(user, "ws_hib");
 
-    const started = await stub.exec({ organizationId: ORG, workspaceId: "ws_hib", command: "hold" });
+    const started = await stub.exec({ organizationId: ORG, userId: user.userId, workspaceId: "ws_hib", command: "hold" });
     expect(started.ok && started.status).toBe("running");
     const execId = started.ok ? started.execId : "";
 
@@ -196,7 +203,7 @@ describe("RepoRunnerDO hibernation", () => {
 
     // The socket survived: the runner is still connected and serves calls.
     expect((await stub.getRunnerStatus()).connected).toBe(true);
-    const read = await stub.fileOp({ organizationId: ORG, workspaceId: "ws_hib", operation: { op: "read", path: "README.md" } });
+    const read = await stub.fileOp({ organizationId: ORG, userId: user.userId, workspaceId: "ws_hib", operation: { op: "read", path: "README.md" } });
     expect(read.ok).toBe(true);
 
     // The command finishes while nothing is listening; its result reaches durable state.
@@ -204,20 +211,20 @@ describe("RepoRunnerDO hibernation", () => {
     await settle();
     await evictDurableObject(stub);
 
-    const polled = await stub.pollExec({ organizationId: ORG, execId, waitMs: 5000 });
+    const polled = await stub.pollExec({ organizationId: ORG, userId: user.userId, execId, waitMs: 5000 });
     expect(polled.ok && polled.status).toBe("finished");
     expect(polled.ok && polled.output).toBe("built 42 files\n");
     expect(polled.ok && polled.outcome?.exitCode).toBe(0);
 
     // A runner restart forgets the command: a resume never runs it again.
-    const second = await stub.exec({ organizationId: ORG, workspaceId: "ws_hib", command: "hold" });
+    const second = await stub.exec({ organizationId: ORG, userId: user.userId, workspaceId: "ws_hib", command: "hold" });
     const secondId = second.ok ? second.execId : "";
     runner.restart();
     expect(await runner.connect()).toBe(101);
     await waitConnected(stub);
     await evictDurableObject(stub);
 
-    const lost = await stub.pollExec({ organizationId: ORG, execId: secondId });
+    const lost = await stub.pollExec({ organizationId: ORG, userId: user.userId, execId: secondId });
     expect(lost.ok && lost.outcome?.reason).toBe("lost");
     expect(runner.runs.get(secondId)).toBe(1);
     expect(runner.runs.get(execId)).toBe(1);
@@ -309,7 +316,7 @@ describe("RepoRunnerDO idle alarm", () => {
     }
 
     runner.skipPaths.clear();
-    github.setState(codespaceName, "Available");
+    await wakeAgain(user, codespaceName);
     expect(await runner.connect()).toBe(101);
     await waitConnected(stub);
 
@@ -332,7 +339,7 @@ describe("RepoRunnerDO idle alarm", () => {
   it("does not stop while a command is running, and syncs back with the runner gone by marking needs_wake", async () => {
     const { user, stub, runner, codespaceName } = await startedRunner("user_busy", 109);
     await handIn(user, "ws_busy");
-    const started = await stub.exec({ organizationId: ORG, workspaceId: "ws_busy", command: "hold" });
+    const started = await stub.exec({ organizationId: ORG, userId: user.userId, workspaceId: "ws_busy", command: "hold" });
     expect(started.ok).toBe(true);
 
     expect(await runDurableObjectAlarm(stub)).toBe(true);
@@ -372,7 +379,7 @@ describe("synced is something the edge confirms", () => {
     expect(runner.read("ws_ack", "src/huge.ts")).toBe(huge);
 
     // Wake, shrink the file, stop: now the edge takes everything and acknowledges it.
-    github.setState(codespaceName, "Available");
+    await wakeAgain(user, codespaceName);
     expect(await runner.connect()).toBe(101);
     await waitConnected(stub);
     expect((await stub.handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: ORG, workspaceId: "ws_ack" })).ok).toBe(true);

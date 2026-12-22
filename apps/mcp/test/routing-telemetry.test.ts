@@ -2,6 +2,8 @@ import { env, exports } from "cloudflare:workers";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { setCodespacesPortForTests } from "../src/codespaces-port.ts";
+import { FakeGitHub, migrateD1 } from "./runner-fixtures.ts";
 import { tryExecuteWorkerCommand } from "../src/worker-commands.ts";
 import { buildWorkspaceDoName } from "../src/workspace-rpc.ts";
 
@@ -107,13 +109,13 @@ async function callTool(name: string, args: ToolArgs) {
   await response.text();
 }
 
-async function seed(workspaceId: string) {
+async function seed(workspaceId: string, repo = "wyomlabs/telemetry-fixture") {
   const result = await env.WORKSPACE_DO.getByName(buildWorkspaceDoName(ORG, workspaceId)).hydrateFromSnapshot({
     operationId: `op_${workspaceId}`,
     workspaceId,
     organizationId: ORG,
     userId: "user_local_dev",
-    repo: "wyomlabs/telemetry-fixture",
+    repo,
     baseRef: "main",
     baseSha: "1111111111111111111111111111111111111111",
     skippedFilesCount: 0,
@@ -211,6 +213,44 @@ describe("routing telemetry", () => {
       // The first run covers every call kind once, in order.
       { numRuns: 12, examples: [[CALLS.map((_, index) => index)]] },
     );
+  });
+
+  it("carries no caller text on the Codespace-routed path either", async () => {
+    const repo = "wyomlabs/telemetry-codespace";
+    const workspaceId = "ws_tel_codespace";
+    await seed(workspaceId, repo);
+    await migrateD1();
+    await env.DB.prepare("INSERT OR IGNORE INTO organization (id, name, slug, created_at) VALUES (?, 'dev', 'dev', 1)").bind(ORG).run();
+    await env.DB.prepare("INSERT INTO repo (id, organization_id, full_name, compute_mode, created_at, updated_at) VALUES ('repo_tel_cs', ?, ?, 'codespace', 1, 1)")
+      .bind(ORG, repo)
+      .run();
+    // GitHub refuses every call: each command is routed to the Codespace and stops at the wake.
+    new FakeGitHub().install();
+
+    const cases: Array<{ readonly command: string; readonly binary: string }> = [
+      { command: `${MARKER} --version`, binary: "<other>" },
+      { command: `env X=1 ./${MARKER}.sh`, binary: "<other>" },
+      { command: `timeout 30 ${MARKER}`, binary: "<other>" },
+      { command: `node ${MARKER}.mjs`, binary: "node" },
+      { command: `bash -c 'pnpm test ${MARKER}'`, binary: "pnpm" },
+    ];
+
+    try {
+      for (const { command, binary } of cases) {
+        const { events, lines } = captureRoutingEvents();
+        await callTool("bash", { workspace_id: workspaceId, command });
+        vi.restoreAllMocks();
+
+        expect(events).toHaveLength(1);
+        expect({ class: events[0]?.class, binary: events[0]?.binary, servedBy: events[0]?.servedBy }, command).toEqual({ class: "machine_needed", binary, servedBy: "codespace" });
+
+        for (const line of lines) {
+          expect(line).not.toContain(MARKER);
+        }
+      }
+    } finally {
+      setCodespacesPortForTests(null);
+    }
   });
 
   it("logs a verify target only as a plain label", async () => {

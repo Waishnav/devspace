@@ -18,6 +18,7 @@ import {
   codespacesEnabled,
   decideRoute,
   loadComputeSettings,
+  mayUseCodespace,
   runnerStubFor,
   runnerTelemetryId,
   serveInCodespace,
@@ -27,7 +28,7 @@ import {
 } from "./codespace-routing.ts";
 import { machineNeed } from "./machine-commands.ts";
 import { recordRepoSetupState } from "./repo-settings.ts";
-import { classifyCall, logCostEvent, logRoutingEvent, type CallSignal } from "./telemetry.ts";
+import { classifyCall, logCostEvent, logRoutingEvent, toLabel, type CallSignal } from "./telemetry.ts";
 import { parseStandaloneCommand, tryExecuteWorkerCommand } from "./worker-commands.ts";
 import type { WorkspaceDO } from "./workspace-do.ts";
 import {
@@ -122,6 +123,12 @@ async function checkAppInstalled(
   return `DevSpace's GitHub App is not installed on ${repoFullName}, so changes made there could never be pushed. ${install}, then call open_workspace again.`;
 }
 
+/** AGENTS.md as the side holding the files gave it; `unavailable` says why it could not be read. */
+interface AgentsRead {
+  readonly content: string | null;
+  readonly unavailable?: string;
+}
+
 interface ToolCallRecord {
   workspaceId: string | undefined;
   signals: ReadonlyArray<CallSignal>;
@@ -214,6 +221,8 @@ export function createDevSpaceMcpServer(
     stub: DurableObjectStub<WorkspaceDO>,
     workspaceId: string,
     request: CodespaceCall,
+    /** The edge already found a command it cannot run (a `machine_needed` signal): this call needs a machine. */
+    discovered?: CallSignal & { readonly kind: "machine_needed" },
   ): Promise<ToolText | null> => {
     const routing = await stub.getRouting(principal.organizationId);
 
@@ -226,9 +235,13 @@ export function createDevSpaceMcpServer(
     noteNotice(call, stub, ownership.notice ?? null);
     let needsMachine = false;
     let computeMode: "ci" | "codespace" = "ci";
+    // One decision feeds both routing and telemetry.
+    const need = request.kind === "bash" ? machineNeed(request.command) : null;
 
-    if (request.kind === "bash") {
-      needsMachine = machineNeed(request.command).needed;
+    if (need) {
+      // A command named only at run time (`$CMD`, `bash script.sh`) may need the machine: in
+      // Codespace mode it runs there rather than half-running on the edge first.
+      needsMachine = discovered !== undefined || need.needed || need.dynamic;
 
       // Settings are read only when they could matter: an edge-held workspace and a machine command.
       if (ownership.owner === "edge" && needsMachine && codespacesEnabled(env)) {
@@ -252,17 +265,17 @@ export function createDevSpaceMcpServer(
     call.servedBy = "codespace";
     const signals: CallSignal[] = [];
 
-    // Classified by what the command needs, whether it ran or only woke the Codespace.
-    if (request.kind === "bash") {
-      const need = machineNeed(request.command);
-
-      if (need.needed) {
-        signals.push({ kind: "machine_needed", binary: need.binary });
-      }
+    // Classified by what the command needs, whether it ran or only woke the Codespace. The binary
+    // is caller text: only a plain label reaches the event.
+    if (need?.needed) {
+      signals.push({ kind: "machine_needed", binary: toLabel(need.binary) });
+    } else if (discovered) {
+      signals.push(discovered);
     }
 
-    const outcome = await serveInCodespace({ env, principal, workspaceId, stub, metadata, ownership }, request);
+    // Recorded first, so even a call that fails while waking is classified.
     call.signals = signals;
+    const outcome = await serveInCodespace({ env, principal, workspaceId, stub, metadata, ownership }, request);
 
     // Something learned while waking (the Codespace was deleted, a sync-back was partial) is said now.
     const after = await stub.getRouting(principal.organizationId);
@@ -283,16 +296,28 @@ export function createDevSpaceMcpServer(
     return outcome.result;
   };
 
+  /** True when this workspace's repository is set to Codespace mode and the mode is available. */
+  const inCodespaceMode = async (stub: DurableObjectStub<WorkspaceDO>): Promise<boolean> => {
+    const routing = await stub.getRouting(principal.organizationId);
+
+    return routing.ok && codespacesEnabled(env) && (await loadComputeSettings(env, principal.organizationId, routing.metadata.repo)).computeMode === "codespace";
+  };
+
   /** Reads AGENTS.md from the Codespace that holds the workspace, without waking it. */
-  const agentsFromCodespace = async (metadata: WorkspaceMetadata, workspaceId: string): Promise<{ content: string | null } | { content: null; unavailable: true }> => {
+  const agentsFromCodespace = async (metadata: WorkspaceMetadata, workspaceId: string): Promise<AgentsRead> => {
+    // A teammate's open neither reads through the creator's Codespace nor resets its idle timer.
+    if (!mayUseCodespace(principal, metadata)) {
+      return { content: null, unavailable: "(AGENTS.md is not shown: this workspace's files are in its creator's GitHub Codespace, which only they can use.)" };
+    }
+
     const runner = runnerStubFor(env, metadata.userId, metadata.repo);
     const status = await runner.getRunnerStatus();
 
     if (!status.connected || !status.ownedWorkspaces.some((entry) => entry.workspaceId === workspaceId && entry.status === "owned")) {
-      return { content: null, unavailable: true };
+      return { content: null, unavailable: "(AGENTS.md is not shown: this workspace's files are in its stopped Codespace.)" };
     }
 
-    const read = await runner.fileOp({ organizationId: principal.organizationId, workspaceId, operation: { op: "read", path: "AGENTS.md" } });
+    const read = await runner.fileOp({ organizationId: principal.organizationId, workspaceId, userId: principal.userId, operation: { op: "read", path: "AGENTS.md" } });
 
     return { content: read.ok && read.body.kind === "read" ? read.body.content : null };
   };
@@ -554,12 +579,12 @@ export function createDevSpaceMcpServer(
         }
 
         // AGENTS.md comes from the side that holds the files; the edge copy may be stale.
-        const agents = owner === "edge" ? { content: data.agentsContent } : await agentsFromCodespace(data.metadata, workspaceId);
+        const agents: AgentsRead = owner === "edge" ? { content: data.agentsContent ?? null } : await agentsFromCodespace(data.metadata, workspaceId);
 
         if (agents.content) {
           lines.push("", "--- Loaded AGENTS.md ---", agents.content.slice(0, 4000));
-        } else if ("unavailable" in agents) {
-          lines.push("", "(AGENTS.md is not shown: this workspace's files are in its stopped Codespace.)");
+        } else if (agents.unavailable) {
+          lines.push("", agents.unavailable);
         }
 
         return {
@@ -774,8 +799,26 @@ export function createDevSpaceMcpServer(
         }
 
         call.signals = data.signals;
+        const discovered = data.signals.find((signal): signal is CallSignal & { kind: "machine_needed" } => signal.kind === "machine_needed");
+
+        // The edge found a command it cannot run that routing could not see in advance. In
+        // Codespace mode it runs in the Codespace instead of ending in a CI redirect, unless the
+        // edge already did something a second run would repeat.
+        if (discovered && !data.sideEffects) {
+          const routed = await routeToCodespace(call, stub, workspace_id, { kind: "bash", command }, discovered);
+
+          if (routed) {
+            return routed;
+          }
+        }
 
         const chunks: string[] = [];
+
+        if (discovered && data.sideEffects && (await inCodespaceMode(stub))) {
+          chunks.push(
+            `[devspace] This command needs the Codespace (${discovered.binary}), but part of it already ran outside it and changed files or GitHub, so it was not run again there (that would repeat those steps). Run the part that needs the machine again; it runs in the Codespace.`,
+          );
+        }
 
         if (data.stdout.length > 0) {
           chunks.push(data.stdout.trimEnd());

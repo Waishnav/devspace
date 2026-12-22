@@ -14,7 +14,7 @@ Environment:
   GITHUB_REPOSITORY             set by GitHub (owner/name)
   DEVSPACE_RUNNER_URL           default wss://mcp.devspace.run/api/runner/ws
   DEVSPACE_REPO_DIR             repository checkout (default: current directory)
-  DEVSPACE_RUNNER_IDLE_MINUTES  exit after this long without requests (default 30)
+  DEVSPACE_RUNNER_IDLE_MINUTES  exit after this long without requests (default 90)
 `;
 
 async function main(): Promise<number> {

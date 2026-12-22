@@ -97,6 +97,17 @@ export interface RoutingContext {
   readonly ownership: WorkspaceOwnership;
 }
 
+/**
+ * The rule for every path that reaches a workspace's RepoRunnerDO: only the user who opened the
+ * workspace may use its Codespace (RepoRunnerDO enforces it again with the caller's userId).
+ */
+export function mayUseCodespace(principal: AuthenticatedPrincipal, metadata: WorkspaceMetadata): boolean {
+  return principal.userId === metadata.userId;
+}
+
+export const FOREIGN_CODESPACE =
+  "This workspace's files are in its creator's GitHub Codespace, which only they can use. Ask them to continue, or open your own workspace.";
+
 export function codespacesEnabled(env: WorkerEnv): boolean {
   return env.CODESPACES_ENABLED === "true" && env.DEVSPACE_KILL_SWITCH !== "true";
 }
@@ -237,8 +248,8 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
   }
 
   // A Codespace belongs to one GitHub user; nobody else's call may use or bill it.
-  if (principal.userId !== metadata.userId) {
-    return refused("This workspace's files are in its creator's GitHub Codespace, which only they can use. Ask them to continue, or open your own workspace.");
+  if (!mayUseCodespace(principal, metadata)) {
+    return refused(FOREIGN_CODESPACE);
   }
 
   if (!principal.githubToken) {
@@ -382,7 +393,7 @@ export async function serveInCodespace(ctx: RoutingContext, call: CodespaceCall)
     return woke.kind === "edge" ? { kind: "edge" } : { kind: woke.kind === "waiting" ? "waiting" : "served", result: woke.result };
   }
 
-  const ref = { organizationId: ctx.principal.organizationId, workspaceId: ctx.workspaceId };
+  const ref: CallerRef = { organizationId: ctx.principal.organizationId, workspaceId: ctx.workspaceId, userId: ctx.principal.userId };
 
   switch (call.kind) {
     case "read":
@@ -394,6 +405,13 @@ export async function serveInCodespace(ctx: RoutingContext, call: CodespaceCall)
     case "show_changes":
       return { kind: "served", result: await showChangesInCodespace(ctx, woke.runner, ref, deadline) };
   }
+}
+
+/** A workspace and the user calling for it: every RepoRunnerDO call that uses the Codespace carries both. */
+interface CallerRef {
+  readonly organizationId: string;
+  readonly workspaceId: string;
+  readonly userId: string;
 }
 
 export type CodespaceCall =
@@ -448,7 +466,7 @@ interface CollectedExec {
  * Polls a command the Codespace is running until it finishes or the deadline passes. Each poll
  * is a short RPC that returns at once; the waiting happens here, in the Worker.
  */
-async function collectExec(runner: DurableObjectStub<RepoRunnerDO>, organizationId: string, first: Extract<ExecRpcResult, { ok: true }>, deadline: number): Promise<CollectedExec | { readonly error: string }> {
+async function collectExec(runner: DurableObjectStub<RepoRunnerDO>, caller: { readonly organizationId: string; readonly userId: string }, first: Extract<ExecRpcResult, { ok: true }>, deadline: number): Promise<CollectedExec | { readonly error: string }> {
   let output = first.output;
   let latest = first;
   let attempt = 0;
@@ -456,7 +474,7 @@ async function collectExec(runner: DurableObjectStub<RepoRunnerDO>, organization
   while (latest.status === "running" && Date.now() < deadline) {
     await sleep(Math.min(pollDelay(attempt), Math.max(0, deadline - Date.now())));
     attempt += 1;
-    const next = await runner.pollExec({ organizationId, execId: first.execId, fromOffset: latest.nextOffset, waitMs: 0 });
+    const next = await runner.pollExec({ organizationId: caller.organizationId, userId: caller.userId, execId: first.execId, fromOffset: latest.nextOffset, waitMs: 0 });
 
     if (!next.ok) {
       return { error: next.error };
@@ -508,7 +526,7 @@ function formatExec(collected: CollectedExec, startedAt: number): ToolText {
   return { isError: !(outcome?.reason === "exited" && exitCode === 0), content: [{ type: "text", text: lines.length > 0 ? lines.join("\n") : "(exit code 0)" }] };
 }
 
-async function execInCodespace(runner: DurableObjectStub<RepoRunnerDO>, ref: { organizationId: string; workspaceId: string }, command: string, deadline: number): Promise<ToolText> {
+async function execInCodespace(runner: DurableObjectStub<RepoRunnerDO>, ref: CallerRef, command: string, deadline: number): Promise<ToolText> {
   const startedAt = Date.now();
   const started = await runner.exec({ ...ref, command, waitMs: 0 });
 
@@ -516,7 +534,7 @@ async function execInCodespace(runner: DurableObjectStub<RepoRunnerDO>, ref: { o
     return text(started.error, true);
   }
 
-  const collected = await collectExec(runner, ref.organizationId, started, deadline);
+  const collected = await collectExec(runner, ref, started, deadline);
 
   if ("error" in collected) {
     return text(`Lost track of the command (exec ${started.execId}): ${collected.error}\nResume with: devspace exec --resume ${started.execId}`, true);
@@ -536,15 +554,20 @@ async function execInCodespace(runner: DurableObjectStub<RepoRunnerDO>, ref: { o
 
 /** `devspace exec --resume <execId>`: the rest of a command that outlasted its tool call. */
 export async function resumeExec(env: WorkerEnv, principal: AuthenticatedPrincipal, metadata: WorkspaceMetadata, execId: string): Promise<ToolText> {
+  if (!mayUseCodespace(principal, metadata)) {
+    return text(FOREIGN_CODESPACE, true);
+  }
+
   const runner = runnerStubFor(env, metadata.userId, metadata.repo);
   const startedAt = Date.now();
-  const first = await runner.pollExec({ organizationId: principal.organizationId, execId, fromOffset: 0, waitMs: 0 });
+  const caller = { organizationId: principal.organizationId, userId: principal.userId };
+  const first = await runner.pollExec({ ...caller, execId, fromOffset: 0, waitMs: 0 });
 
   if (!first.ok) {
     return text(first.error, true);
   }
 
-  const collected = await collectExec(runner, principal.organizationId, first, startedAt + CALL_WAIT_MS);
+  const collected = await collectExec(runner, caller, first, startedAt + CALL_WAIT_MS);
 
   if ("error" in collected) {
     return text(collected.error, true);
@@ -557,7 +580,7 @@ export async function resumeExec(env: WorkerEnv, principal: AuthenticatedPrincip
  * `show_changes` while the Codespace holds the files: the same base-to-now diff the edge would
  * show, computed in the worktree with a throwaway index so the agent's own index is untouched.
  */
-async function showChangesInCodespace(ctx: RoutingContext, runner: DurableObjectStub<RepoRunnerDO>, ref: { organizationId: string; workspaceId: string }, deadline: number): Promise<ToolText> {
+async function showChangesInCodespace(ctx: RoutingContext, runner: DurableObjectStub<RepoRunnerDO>, ref: CallerRef, deadline: number): Promise<ToolText> {
   const base = ctx.metadata.baseSha;
 
   if (!/^[0-9a-f]{40}$/.test(base)) {
@@ -571,7 +594,7 @@ async function showChangesInCodespace(ctx: RoutingContext, runner: DurableObject
     return text(started.error, true);
   }
 
-  const collected = await collectExec(runner, ref.organizationId, started, deadline);
+  const collected = await collectExec(runner, ref, started, deadline);
 
   if ("error" in collected) {
     return text(collected.error, true);
@@ -640,7 +663,7 @@ export async function syncBackToEdge(options: WakeOptions): Promise<string | nul
     return woke.kind === "edge" ? null : woke.result.content.map((part) => part.text).join("\n");
   }
 
-  const synced = await woke.runner.handoffOut({ organizationId: options.organizationId, workspaceId: options.workspaceId });
+  const synced = await woke.runner.handoffOut({ organizationId: options.organizationId, workspaceId: options.workspaceId, userId: options.principal.userId });
 
   if (!synced.ok) {
     return `Could not sync the workspace back from its Codespace: ${synced.error}`;

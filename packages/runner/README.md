@@ -44,7 +44,10 @@ node devspace-runner.mjs
 Codespace. Optional: `DEVSPACE_RUNNER_URL` (default
 `wss://mcp.devspace.run/api/runner/ws`; plain `ws://` only for localhost),
 `DEVSPACE_REPO_DIR` (default: the current directory), and
-`DEVSPACE_RUNNER_IDLE_MINUTES` (default 30).
+`DEVSPACE_RUNNER_IDLE_MINUTES` (default 90, longer than the longest idle stop
+DevSpace allows). The runner exits 0 when DevSpace shuts it down, when it goes
+idle, or on a signal, and its supervisor does not restart a clean exit; it
+restarts the runner only after a crash.
 
 Worktrees live in `<repo>/.devspace/worktrees/<workspaceId>` (at most 10),
 with state in `<repo>/.devspace/state.json`. `.devspace/` is added to the

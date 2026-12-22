@@ -12,6 +12,8 @@ const CODESPACES_ON = [
   "test/runner-auth.test.ts",
   "test/ownership-model.test.ts",
   "test/repo-runner-lifecycle.test.ts",
+  "test/drain-model.test.ts",
+  "test/codespace-access.test.ts",
 ];
 
 function project(name: string, files: { include: string[]; exclude?: string[] }, flags: { autonomousJobs: boolean; codespaces: boolean }) {

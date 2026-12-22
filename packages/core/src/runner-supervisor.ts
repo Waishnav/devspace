@@ -1,7 +1,10 @@
 /**
  * The bash supervisor that keeps devspace-runner alive inside a Codespace: it restarts the
- * runner whenever it exits, waiting 1s, then 2s, 4s ... up to 60s, and back to 1s after a run
- * that lasted 5 minutes. A Codespace stop ends it with the container.
+ * runner after a crash (any non-zero exit), waiting 1s, then 2s, 4s ... up to 60s, and back to
+ * 1s after a run that lasted 5 minutes. An intentional exit is final: the runner exits 0 only
+ * when DevSpace told it to shut down, it went idle, or it was signalled, and restarting it then
+ * would reconnect a runner to a Codespace that is stopping. The next start of the Codespace
+ * starts a new supervisor (postStartCommand).
  *
  * Paths come from the environment (`DEVSPACE_RUNNER_NODE`, `DEVSPACE_RUNNER_BUNDLE`), never the
  * command line, so `pkill -f devspace-runner.mjs` kills the runner and not its supervisor.
@@ -20,6 +23,10 @@ while :; do
   child=$!
   wait "$child"
   code=$?
+  if [ "$code" -eq 0 ]; then
+    echo "[supervisor] $(date -u +%FT%TZ) runner exited cleanly; not restarting"
+    exit 0
+  fi
   if [ $(( $(date +%s) - started )) -ge 300 ]; then delay="$initial"; fi
   echo "[supervisor] $(date -u +%FT%TZ) runner exited ($code); restarting in \${delay}s"
   sleep "$delay"

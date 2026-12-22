@@ -33,6 +33,14 @@ export class FakeGitHub {
   readonly codespaces = new Map<string, ModelCodespace>();
   /** Any token GitHub accepts (an app user token or a Codespace's GITHUB_TOKEN) -> GitHub user id. */
   readonly tokens = new Map<string, number>();
+  /** A Codespace's token reaches only its own repository; a token not listed reaches every repository its user can push to. */
+  readonly tokenRepo = new Map<string, string>();
+  /** Runs once, before GitHub performs the next stop or delete: lets a test interleave calls with it. */
+  beforeStop: (() => Promise<void>) | null = null;
+  beforeDelete: (() => Promise<void>) | null = null;
+  /** How many of the next stop requests GitHub fails with a 502; every stop request is counted. */
+  failStops = 0;
+  stopRequests = 0;
   private serial = 0;
 
   install(): void {
@@ -61,8 +69,25 @@ export class FakeGitHub {
 
         return this.tokens.get(token) ?? null;
       },
+      canPushTo: async (token, repo) => {
+        await tick();
+        const scope = this.tokenRepo.get(token);
+
+        return this.tokens.has(token) && (scope === undefined || scope.toLowerCase() === repo.toLowerCase());
+      },
       client: (token) => this.client(token),
     };
+  }
+
+  private hooked<A>(which: "beforeStop" | "beforeDelete", effect: Effect.Effect<A, GitHubApiError>): Effect.Effect<A, GitHubApiError> {
+    return Effect.flatMap(
+      Effect.promise(async () => {
+        const hook = this[which];
+        this[which] = null;
+        await hook?.();
+      }),
+      () => effect,
+    );
   }
 
   private client(token: string): CodespacesClient {
@@ -131,17 +156,24 @@ export class FakeGitHub {
           return entry.codespace;
         }),
       stopCodespace: (name) =>
-        call("stopCodespace", (owner) => {
+        this.hooked("beforeStop", call("stopCodespace", (owner) => {
+          this.stopRequests += 1;
+
+          if (this.failStops > 0) {
+            this.failStops -= 1;
+            throw new GitHubApiError({ operation: "stopCodespace", status: 502, message: "Bad Gateway" });
+          }
+
           const entry = own("stopCodespace", owner, name);
           entry.codespace = { ...entry.codespace, state: "Shutdown" };
 
           return entry.codespace;
-        }),
+        })),
       deleteCodespace: (name) =>
-        call("deleteCodespace", (owner) => {
+        this.hooked("beforeDelete", call("deleteCodespace", (owner) => {
           own("deleteCodespace", owner, name);
           this.codespaces.delete(name);
-        }),
+        })),
       setUserCodespaceSecret: () => Effect.fail(new GitHubApiError({ operation: "setUserCodespaceSecret", status: 403, message: "not modelled" })),
       deleteUserCodespaceSecret: () => Effect.fail(new GitHubApiError({ operation: "deleteUserCodespaceSecret", status: 403, message: "not modelled" })),
     };
@@ -295,8 +327,12 @@ export class FakeRunner {
   beforeHandoffInReply: (() => Promise<void>) | null = null;
   /** Runs once, after the next handoff_out is captured and before it is answered: a reply in flight. */
   beforeHandoffOutReply: (() => Promise<void>) | null = null;
+  /** Runs once, before the next handoff_ack is answered: the edge already applied that sync-back. */
+  beforeAckReply: (() => Promise<void>) | null = null;
   socket: WebSocket | null = null;
   shutdownReceived = 0;
+  /** Every frame the server sent, heartbeats aside: what reached the Codespace at all. */
+  framesReceived = 0;
 
   constructor(
     readonly codespaceName: string,
@@ -447,6 +483,10 @@ export class FakeRunner {
   }
 
   private dispatch(frame: ServerToRunnerFrame): void {
+    if (frame.type !== "ping" && frame.type !== "pong") {
+      this.framesReceived += 1;
+    }
+
     switch (frame.type) {
       case "handoff_in": {
         const existing = this.worktrees.get(frame.workspaceId);
@@ -562,7 +602,15 @@ export class FakeRunner {
           worktree.reported = null;
         }
 
-        this.reply(frame.id, { kind: "handoff_ack", workspaceId: frame.workspaceId, released });
+        const ack = () => this.reply(frame.id, { kind: "handoff_ack", workspaceId: frame.workspaceId, released });
+        const hook = this.beforeAckReply;
+        this.beforeAckReply = null;
+
+        if (hook) {
+          void hook().then(ack);
+        } else {
+          ack();
+        }
 
         return;
       }
