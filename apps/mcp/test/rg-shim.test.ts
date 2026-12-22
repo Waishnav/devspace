@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import fc from "fast-check";
 import { describe, expect, inject, it } from "vitest";
 import { buildWorkspaceDoName } from "../src/workspace-rpc.ts";
 
@@ -117,6 +118,53 @@ describe("workspace rg", () => {
 
     const counted = await rg(workspaceId, "printf 'alpha\\nfoo\\n' | rg -c -v foo");
     expect(counted.stdout).toBe("1\n");
+  });
+
+  /**
+   * Law: piped or redirected input is rg's whole input, however short. Empty input matches nothing
+   * (exit 1, no output), never the workspace's files; only an rg with no input and no path searches
+   * the workspace. Where DevSpace cannot tell (rg inside a nested script), empty input fails loudly.
+   */
+  it("treats empty piped input as empty input, never as a search of the workspace", async () => {
+    const workspaceId = "ws_rg_empty_stdin";
+    await hydrate(workspaceId, [{ path: "src/todo.ts", content: "// TODO: in the workspace\n" }]);
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.constantFrom("TODO one", "nothing", "todo lower", ""), { maxLength: 3 }),
+        fc.constantFrom(
+          (input: string) => `printf '%s' ${shellQuote(input)} | rg TODO`,
+          (input: string) => `printf '%s' ${shellQuote(input)} | { rg TODO; }`,
+          (input: string) => `out=$(printf '%s' ${shellQuote(input)} | rg TODO); code=$?; printf '%s' "$out"; exit $code`,
+          (input: string) => `echo start; printf '%s' ${shellQuote(input)} | rg -c TODO`,
+          (input: string) => `rg TODO <<< ${shellQuote(input)}`,
+        ),
+        async (lines, form) => {
+          const input = lines.length === 0 ? "" : `${lines.join("\n")}\n`;
+          const command = form(input);
+          const result = await rg(workspaceId, command);
+          const hits = lines.filter((line) => line.includes("TODO"));
+
+          expect(result.stdout, command).not.toContain("in the workspace");
+          expect(result.exitCode, `${command}\n${result.stderr}`).toBe(hits.length > 0 ? 0 : 1);
+        },
+      ),
+      { numRuns: 30 },
+    );
+
+    // A clean tree's diff is empty: the reviewer's case.
+    const diffed = await rg(workspaceId, "git diff | rg TODO");
+    expect({ stdout: diffed.stdout, exitCode: diffed.exitCode }).toEqual({ stdout: "", exitCode: 1 });
+
+    // No input and no path: the workspace.
+    const searched = await rg(workspaceId, "rg TODO");
+    expect(searched.stdout).toContain("in the workspace");
+
+    // Where DevSpace cannot see the pipe, empty input is refused rather than searching the workspace.
+    const nested = await rg(workspaceId, "printf '' | bash -c 'rg TODO'");
+    expect(nested.stdout).not.toContain("in the workspace");
+    expect(nested.exitCode).toBe(2);
+    expect(nested.stderr).toContain("rg PATTERN .");
   });
 
   it("reports truncation instead of returning a silently partial result", async () => {

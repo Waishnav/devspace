@@ -71,7 +71,10 @@ export function utf8ByteLength(value: string): number {
 
 // Workspace ids name a directory under `.devspace/worktrees/`, so they are a
 // strict token rather than a free string.
-const WorkspaceId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/, "invalid workspace id");
+/** A workspace id: valid in a worktree path, a branch name and every runner frame. */
+export const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+const WorkspaceId = z.string().regex(WORKSPACE_ID_PATTERN, "invalid workspace id");
 const ExecId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/, "invalid exec id");
 const RequestId = z.string().min(1).max(128);
 const RelativePath = z.string().min(1).max(4096);

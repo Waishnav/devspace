@@ -13,7 +13,12 @@
  *   on `x-foo-` gives `-foo`); ripgrep's engine sometimes reports a later start.
  * - `.gitignore` rules are not applied (the workspace holds tracked files only).
  *   Hidden files and directories are skipped unless `--hidden`, like ripgrep.
+ * - An rg inside `bash -c`, `eval` or a function, given empty input, is refused:
+ *   there DevSpace cannot see whether its stdin was piped (rg-stdin.ts), and
+ *   searching the workspace instead would answer a different question.
  */
+
+import type { RgStdin } from "./rg-stdin.ts";
 
 export interface RgGrepMatch {
   readonly path: string;
@@ -48,6 +53,11 @@ export interface RgInvocation {
   readonly cwd: string;
   /** Piped input; searched instead of the workspace when no path is given. */
   readonly stdin: string;
+  /**
+   * Whether stdin is a pipe or redirection (`pipe`), not one (`none`), or cannot be told (`unknown`,
+   * see rg-stdin.ts). Empty piped input is empty input: it matches nothing.
+   */
+  readonly stdinSource: RgStdin;
   readonly maxMatches: number;
 }
 
@@ -730,7 +740,19 @@ export async function runRg(workspace: RgWorkspace, invocation: RgInvocation): P
   const errors: string[] = [];
   const notes: string[] = [];
 
-  if (query.paths.length === 0 && invocation.stdin.length > 0 && !query.listFiles) {
+  const readsStdin = query.paths.length === 0 && !query.listFiles;
+
+  // Empty input where DevSpace cannot see whether it was piped: never guess the workspace.
+  if (readsStdin && invocation.stdinSource === "unknown" && invocation.stdin.length === 0) {
+    return {
+      stdout: "",
+      stderr:
+        "rg: DevSpace cannot tell whether this rg was given piped input (it runs inside bash -c, eval or a function), and the input is empty. To search files, name a path (rg PATTERN .); to search piped output, run rg in the top-level command.\n",
+      exitCode: 2,
+    };
+  }
+
+  if (readsStdin && (invocation.stdinSource === "pipe" || invocation.stdin.length > 0)) {
     const selector = new RegExp(selectSource, flags);
     const selected = splitStdinLines(invocation.stdin).filter(({ text }) => selector.test(text));
 

@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { rgStdinOf, rgStdinPlugin } from "./rg-stdin.ts";
 import { Workspace } from "@cloudflare/computer";
 import {
   WorkspaceFsAdapter,
@@ -814,7 +815,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           grep: (pattern, path, options) => computer.fs.grep(pattern, path, options),
           find: (directory, pattern, exclude, limit) => computer.fs.find(directory, pattern, { exclude, limit }),
         },
-        { args, cwd: bashCtx.cwd, stdin: utf8FromLatin1Bytes(String(bashCtx.stdin)), maxMatches: MAX_RG_MATCHES },
+        { args, cwd: bashCtx.cwd, stdin: utf8FromLatin1Bytes(String(bashCtx.stdin)), stdinSource: rgStdinOf(bashCtx.env), maxMatches: MAX_RG_MATCHES },
       );
 
       if (result.unsupported) {
@@ -1527,6 +1528,8 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         },
       });
 
+      // Every rg the parser can see is told whether its stdin is piped (rg-stdin.ts).
+      bash.registerTransformPlugin(rgStdinPlugin());
       const result = await bash.exec(input.command);
 
       // Avoid SQLite write amplification on read-only commands (ls, cat, rg, git status).

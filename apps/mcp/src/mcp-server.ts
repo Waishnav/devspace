@@ -3,6 +3,7 @@ import {
   MAX_WORKSPACES_PER_ORG,
   VERIFY_SHADOW_REF_PREFIX,
   VIRTUAL_SETUP_SKILL_PATH,
+  WORKSPACE_ID_PATTERN,
   parseRepoFullName,
   type AuthenticatedPrincipal,
   type WorkspaceMetadata,
@@ -389,7 +390,11 @@ export function createDevSpaceMcpServer(
         repo: z.string().min(1).describe("GitHub repository in 'owner/repo' format."),
         ref: z.string().optional().describe("Branch, tag, or commit SHA to hydrate (defaults to repo default branch)."),
         branch: z.string().optional().describe("Optional new working branch name to create from ref (defaults to devspace/<workspace_id>)."),
-        workspace_id: z.string().optional().describe("Existing workspace_id to resume."),
+        workspace_id: z
+          .string()
+          .regex(WORKSPACE_ID_PATTERN, "workspace_id is letters, digits, '_' and '-', starting with a letter or digit, at most 128 characters")
+          .optional()
+          .describe("Existing workspace_id to resume."),
         task: z.string().optional().describe("Short description of the task you are working on."),
       },
     },
@@ -427,7 +432,16 @@ export function createDevSpaceMcpServer(
           };
         }
 
-        if (!workspace_id) {
+        const workspaceId = workspace_id ?? `ws_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+        call.workspaceId = workspaceId;
+        const stub = getWorkspaceStub(env, principal.organizationId, workspaceId);
+
+        // The gates apply to every workspace this call would create, however it is named: an id the
+        // caller made up names nothing yet, and opening it creates a workspace like no id at all.
+        const known = workspace_id === undefined ? null : await stub.getMetadata(principal.organizationId);
+        const creating = known === null || (!known.ok && known.status === 404);
+
+        if (creating) {
           const quotaError = await checkActiveWorkspaceQuota(env, principal.organizationId);
 
           if (quotaError) {
@@ -448,9 +462,6 @@ export function createDevSpaceMcpServer(
         }
 
         const operationId = `op_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
-        const workspaceId = workspace_id ?? `ws_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
-      call.workspaceId = workspaceId;
-        const stub = getWorkspaceStub(env, principal.organizationId, workspaceId);
 
         let data: OpenWorkspaceRpcResult = await stub.open({
           operationId,
