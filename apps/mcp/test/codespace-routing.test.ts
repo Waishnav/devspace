@@ -308,8 +308,18 @@ describe("routing laws", () => {
             case "cheap": {
               const result = await boot.during(() => callTool("bash", { workspace_id: workspaceId, command: "cat README.md" }));
               expect(result.isError, result.text).toBe(false);
-              // The fake runner answers "ran: ..."; the edge prints the file.
-              expect(result.text.startsWith("ran: cat README.md")).toBe(heldBy === "codespace");
+              // Which side served it, by content rather than by the reply's first characters (a
+              // one-time "[devspace] ..." notice may come first): only the fake runner prints the
+              // line "ran: cat README.md", and only the edge prints README.md, whose content in this
+              // model is never that line.
+              const lines = result.text.split("\n");
+              const servedByCodespace = lines.includes("ran: cat README.md");
+              expect(servedByCodespace, result.text).toBe(heldBy === "codespace");
+
+              if (!servedByCodespace) {
+                expect(lines, result.text).toContain(files.get("README.md")?.split("\n")[0]);
+              }
+
               break;
             }
 
@@ -389,7 +399,12 @@ describe("routing laws", () => {
           boot.runner.disconnect();
         }
       }),
-      { numRuns: 24, examples: [["codespace", [{ kind: "machine", path: "a.txt", value: "v1" }, { kind: "stop" }]]] },
+      { numRuns: 24, examples: [
+          ["codespace", [{ kind: "machine", path: "a.txt", value: "v1" }, { kind: "stop" }]],
+          // A runner crash, then a call: the Codespace serves it, after a one-time notice.
+          ["codespace", [{ kind: "machine", path: "a.txt", value: "v1" }, { kind: "crash" }, { kind: "cheap" }]],
+        ],
+      },
     );
   }, 300_000);
 });
