@@ -32,6 +32,9 @@ import { buildWorkspaceDoName, type WorkspaceOwner, type WorkspaceOwnership } fr
  */
 export type Route = "edge" | "codespace" | "wake";
 
+/** How every reply that only waited for the Codespace says so; the agent-facing contract quotes it. */
+export const NOTHING_RAN_YET = "Nothing has run yet";
+
 /** What a call needs, as far as routing is concerned. */
 export type RoutedCall =
   | { readonly kind: "file" }
@@ -205,7 +208,7 @@ function isSyncingBack(status: RunnerStatus, workspaceId: string): boolean {
 }
 
 const STILL_STOPPING = (name: string) =>
-  `[devspace] This workspace's Codespace (${name}) is still shutting down from its last stop, and GitHub cannot start it until that finishes. Nothing has run yet; run the same command again in a few seconds.`;
+  `[devspace] This workspace's Codespace (${name}) is still shutting down from its last stop, and GitHub cannot start it until that finishes. ${NOTHING_RAN_YET}; run the same command again in a few seconds.`;
 
 /**
  * ensureStarted, asked again while GitHub is still stopping the Codespace (a start is refused
@@ -267,7 +270,7 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
   }
 
   if (isSyncingBack(status, options.workspaceId)) {
-    return waiting("[devspace] This workspace is being synced back from its Codespace. Nothing has run yet; run the same command again in a moment.");
+    return waiting(`[devspace] This workspace is being synced back from its Codespace. ${NOTHING_RAN_YET}; run the same command again in a moment.`);
   }
 
   const marker = await env.WORKSPACE_DO.getByName(buildWorkspaceDoName(options.organizationId, options.workspaceId)).getRouting(options.organizationId);
@@ -334,7 +337,7 @@ export async function wakeAndClaim(options: WakeOptions): Promise<WakeOutcome> {
 
       return waiting(
         [
-          `[devspace] Waking this workspace's Codespace (${started.codespaceName}, ${started.status}${since === null ? "" : `, ${since}s so far`}). Nothing has run yet.`,
+          `[devspace] Waking this workspace's Codespace (${started.codespaceName}, ${started.status}${since === null ? "" : `, ${since}s so far`}). ${NOTHING_RAN_YET}.`,
           `${expect}. Run the same command again to continue; it runs as soon as the Codespace is ready.`,
         ].join("\n"),
       );

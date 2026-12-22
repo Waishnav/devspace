@@ -70,6 +70,8 @@ export type RoutingEvent =
       readonly runner?: string | undefined;
       /** True when the reply only said the machine is coming up: nothing ran (counted as waiting). */
       readonly waitingForMachine?: boolean | undefined;
+      /** Which arm of the agent-facing contract experiment served it (src/agent-contract.ts). */
+      readonly arm: "contract" | "baseline";
     }
   | {
       readonly event: "verify.started";

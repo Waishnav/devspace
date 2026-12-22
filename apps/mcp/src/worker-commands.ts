@@ -102,7 +102,7 @@ export function parseStandaloneCommand(command: string): ReadonlyArray<string> |
   return tokens.length > 0 ? tokens : null;
 }
 
-function getVerifyDailyQuota(env: WorkerEnv): number {
+export function getVerifyDailyQuota(env: Pick<WorkerEnv, "MAX_VERIFY_RUNS_PER_ORG_PER_DAY">): number {
   const parsed = Number(env.MAX_VERIFY_RUNS_PER_ORG_PER_DAY ?? "");
 
   if (Number.isFinite(parsed) && parsed > 0) {

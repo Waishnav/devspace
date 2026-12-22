@@ -85,6 +85,7 @@ const ToolCallEvent = z
     servedBy: z.enum(["edge", "codespace"]).optional(),
     runner: z.string().optional(),
     waitingForMachine: z.boolean().optional(),
+    arm: z.enum(["contract", "baseline"]),
   })
   .strict();
 

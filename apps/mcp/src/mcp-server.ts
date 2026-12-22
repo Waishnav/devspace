@@ -15,6 +15,7 @@ import { and, count, eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { WorkerEnv } from "./env.ts";
+import { CONTRACT_INSTRUCTIONS, contractArm, contractLinks, describeCapabilities, loadComputeState, wallFor, withoutFalseRedirect } from "./agent-contract.ts";
 import {
   codespacesEnabled,
   decideRoute,
@@ -158,10 +159,51 @@ export function createDevSpaceMcpServer(
   principal: AuthenticatedPrincipal,
   waitUntil?: WaitUntilFn,
 ): McpServer {
-  const server = new McpServer({
-    name: "devspace",
-    version: "2.0.0",
-  });
+  const arm = contractArm(env);
+  const serverInfo = { name: "devspace", version: "2.0.0" };
+  // With the contract off the server is constructed exactly as before.
+  const server = arm === "contract" ? new McpServer(serverInfo, { instructions: CONTRACT_INSTRUCTIONS }) : new McpServer(serverInfo);
+
+  /**
+   * Contract arm only: the way forward appended to a call that hit something the repository's
+   * mode cannot do. A failed lookup leaves the answer as it was.
+   */
+  const withWall = async <T extends { content: Array<{ type: "text"; text: string }> }>(
+    result: T,
+    stub: DurableObjectStub<WorkspaceDO>,
+    signals: ReadonlyArray<CallSignal>,
+  ): Promise<T> => {
+    const hit = signals.some((signal) => signal.kind === "machine_needed") ? "machine_command" : signals.some((signal) => signal.kind === "verify") ? "verify" : null;
+
+    if (arm !== "contract" || hit === null) {
+      return result;
+    }
+
+    const meta = await stub.getMetadata(principal.organizationId);
+
+    if (!meta.ok) {
+      return result;
+    }
+
+    const state = await loadComputeState(env, {
+      organizationId: principal.organizationId,
+      userId: meta.metadata.userId,
+      repo: meta.metadata.repo,
+      hasVerifyWorkflow: meta.metadata.setupState.hasDevspaceWorkflow,
+      supportsVerifyCommand: meta.metadata.setupState.supportsVerifyCommand === true,
+    });
+
+    const wall = wallFor(state, contractLinks(env), hit);
+
+    if (wall === null) {
+      return result;
+    }
+
+    // One consistent message: the wall replaces any suggestion it contradicts.
+    const content = result.content.map((part) => ({ ...part, text: withoutFalseRedirect(part.text, state) }));
+
+    return { ...result, content: [...content, { type: "text", text: wall }] };
+  };
 
   /**
    * Runs one tool call and emits exactly one `tool.call` event for it, whether it
@@ -201,6 +243,7 @@ export function createDevSpaceMcpServer(
         servedBy: call.servedBy,
         runner: call.runner,
         waitingForMachine: call.waitingForMachine,
+        arm,
       });
 
       if (call.workspaceId && call.signals.some((signal) => signal.kind === "pull_request")) {
@@ -571,7 +614,7 @@ export function createDevSpaceMcpServer(
           `Base: ${data.metadata.baseRef} (${data.metadata.baseSha.slice(0, 8)}) | Branch: ${data.metadata.branchName}`,
         ];
 
-        if (!codespaceMode) {
+        if (arm === "baseline" && !codespaceMode) {
           lines.push(
             `Environment: Cloudflare Edge VFS (no local node_modules or native compiler; batch edits in VFS and verify in CI with \`devspace verify [target]\`).`,
           );
@@ -581,7 +624,17 @@ export function createDevSpaceMcpServer(
           lines.push(`Top-level entries: ${data.topLevel.join(", ")}`);
         }
 
-        if (data.metadata.setupState.hasDevspaceWorkflow) {
+        if (arm === "contract") {
+          const state = await loadComputeState(env, {
+            organizationId: principal.organizationId,
+            userId: data.metadata.userId,
+            repo: data.metadata.repo,
+            hasVerifyWorkflow: data.metadata.setupState.hasDevspaceWorkflow,
+            supportsVerifyCommand: data.metadata.setupState.supportsVerifyCommand === true,
+          });
+
+          lines.push(describeCapabilities(state, contractLinks(env)));
+        } else if (data.metadata.setupState.hasDevspaceWorkflow) {
           lines.push(`CI Verification: configured (.github/workflows/devspace-verify.yml).`);
         } else {
           lines.push(
@@ -790,10 +843,15 @@ export function createDevSpaceMcpServer(
             chunks.push(`(exit code ${workerOutput.exitCode})`);
           }
 
-          return {
+          const result = {
             isError: workerOutput.exitCode !== 0,
-            content: [{ type: "text", text: chunks.join("\n") }],
+            content: [{ type: "text" as const, text: chunks.join("\n") }],
           };
+
+          // A verify that found no CI to run hits a wall; a run's own pass or failure does not.
+          const foundNoCi = workerOutput.exitCode !== 0 || workerOutput.stdout.startsWith("verify: no_ci");
+
+          return foundNoCi ? withWall(result, stub, workerOutput.signals) : result;
         }
 
         const data = await stub.execBash({
@@ -843,10 +901,12 @@ export function createDevSpaceMcpServer(
           chunks.push(`(exit code ${data.exitCode})`);
         }
 
-        return {
+        const result = {
           isError: data.exitCode !== 0,
-          content: [{ type: "text", text: chunks.join("\n") }],
+          content: [{ type: "text" as const, text: chunks.join("\n") }],
         };
+
+        return withWall(result, stub, data.signals);
       }),
   );
 
