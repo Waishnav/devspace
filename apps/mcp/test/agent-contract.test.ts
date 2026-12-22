@@ -1,7 +1,7 @@
-import { COMPUTE_MODES, DEVSPACE_VERIFY_WORKFLOW_PATH, VIRTUAL_SETUP_SKILL_PATH } from "@devspace/core";
+import { COMPUTE_MODES, DEVSPACE_VERIFY_WORKFLOW_PATH, HEAVY_BINARY_VERIFY_LINE, VIRTUAL_SETUP_SKILL_PATH, formatHeavyBinaryRedirect } from "@devspace/core";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { CONTRACT_INSTRUCTIONS, MEASURED, contractArm, describeCapabilities, wallFor, type WorkspaceComputeState } from "../src/agent-contract.ts";
+import { CONTRACT_INSTRUCTIONS, MEASURED, contractArm, describeCapabilities, wallFor, withoutFalseRedirect, type WorkspaceComputeState } from "../src/agent-contract.ts";
 import { NOTHING_RAN_YET, decideRoute } from "../src/codespace-routing.ts";
 import { verifyCommandRefusal } from "../src/verify-args.ts";
 
@@ -109,6 +109,19 @@ describe("agent-facing contract", () => {
         }
       }),
       { numRuns: 300 },
+    );
+  });
+
+  it("a refused command suggests CI only where a CI workflow exists, and keeps the rest of its output", () => {
+    fc.assert(
+      fc.property(stateArb, fc.string(), (state, before) => {
+        const output = `${before}\n${formatHeavyBinaryRedirect("npm", ["test"])}`;
+        const shown = withoutFalseRedirect(output, state);
+
+        expect(shown.includes(HEAVY_BINARY_VERIFY_LINE)).toBe(state.hasVerifyWorkflow);
+        expect(shown.split("\n").filter((line) => line !== HEAVY_BINARY_VERIFY_LINE)).toEqual(output.split("\n").filter((line) => line !== HEAVY_BINARY_VERIFY_LINE));
+      }),
+      { numRuns: 200 },
     );
   });
 

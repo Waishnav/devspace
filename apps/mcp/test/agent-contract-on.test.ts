@@ -1,4 +1,4 @@
-import { DEFAULT_REPO_COMPUTE_CONFIG, MAX_VERIFY_RUNS_PER_ORG_PER_DAY } from "@devspace/core";
+import { DEFAULT_REPO_COMPUTE_CONFIG, HEAVY_BINARY_VERIFY_LINE, MAX_VERIFY_RUNS_PER_ORG_PER_DAY } from "@devspace/core";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -137,6 +137,9 @@ describe("agent-facing contract switched on", () => {
 
       expect(ran.result?.isError).toBe(true);
       expect(textOf(ran).at(-1)).toBe(wallFor(state, links, "machine_command"));
+      // One consistent message: CI is suggested only where a CI workflow exists.
+      expect(textOf(ran).slice(0, -1).join("\n").includes(HEAVY_BINARY_VERIFY_LINE)).toBe(withWorkflow);
+      expect(textOf(ran)[0]).toContain('"npm" cannot run');
 
       // A cheap command meets no wall.
       expect(textOf(await rpc("tools/call", { name: "bash", arguments: { workspace_id: workspaceId, command: "ls" } }))).toHaveLength(1);

@@ -1,4 +1,4 @@
-import { DEVSPACE_VERIFY_WORKFLOW_PATH, VIRTUAL_SETUP_SKILL_PATH, type ComputeMode } from "@devspace/core";
+import { DEVSPACE_VERIFY_WORKFLOW_PATH, HEAVY_BINARY_VERIFY_LINE, VIRTUAL_SETUP_SKILL_PATH, type ComputeMode } from "@devspace/core";
 import { createDb, repoRunner } from "@devspace/db";
 import { and, eq } from "drizzle-orm";
 import { NOTHING_RAN_YET, codespacesEnabled, decideRoute, loadComputeSettings } from "./codespace-routing.ts";
@@ -169,6 +169,22 @@ export function wallFor(state: WorkspaceComputeState, links: ContractLinks, hit:
   const forward = wayForward(state, caps, links);
 
   return [`[devspace] ${missing}`, ...forward.map((line) => line.replace(/^- /, ""))].join(" ");
+}
+
+/**
+ * A refused machine command's output as the contract arm shows it: where the repository has no CI
+ * workflow, the redirect's "Verify in CI instead" line is dropped, because the wall that follows
+ * says there is nothing to verify with. Everything else the command printed is kept.
+ */
+export function withoutFalseRedirect(text: string, state: WorkspaceComputeState): string {
+  if (capabilities(state).verify === "ci") {
+    return text;
+  }
+
+  return text
+    .split("\n")
+    .filter((line) => line !== HEAVY_BINARY_VERIFY_LINE)
+    .join("\n");
 }
 
 export interface ComputeStateInput {

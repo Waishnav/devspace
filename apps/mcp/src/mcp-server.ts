@@ -15,7 +15,7 @@ import { and, count, eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import type { WorkerEnv } from "./env.ts";
-import { CONTRACT_INSTRUCTIONS, contractArm, contractLinks, describeCapabilities, loadComputeState, wallFor } from "./agent-contract.ts";
+import { CONTRACT_INSTRUCTIONS, contractArm, contractLinks, describeCapabilities, loadComputeState, wallFor, withoutFalseRedirect } from "./agent-contract.ts";
 import {
   codespacesEnabled,
   decideRoute,
@@ -195,7 +195,14 @@ export function createDevSpaceMcpServer(
 
     const wall = wallFor(state, contractLinks(env), hit);
 
-    return wall === null ? result : { ...result, content: [...result.content, { type: "text", text: wall }] };
+    if (wall === null) {
+      return result;
+    }
+
+    // One consistent message: the wall replaces any suggestion it contradicts.
+    const content = result.content.map((part) => ({ ...part, text: withoutFalseRedirect(part.text, state) }));
+
+    return { ...result, content: [...content, { type: "text", text: wall }] };
   };
 
   /**
