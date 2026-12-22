@@ -117,6 +117,11 @@ export type ExecBashRpcResult =
       readonly ok: true;
       /** What the command ran into, for the Worker's routing telemetry. */
       readonly signals: ReadonlyArray<CallSignal>;
+      /**
+       * It changed something a second run would change again: a file or the branch, or GitHub
+       * (`gh`, `git push`, `devspace verify`). Only a command without side effects may be re-run in the Codespace.
+       */
+      readonly sideEffects: boolean;
     } & BashExecutionOutput)
   | RpcErrorResult;
 

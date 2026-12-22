@@ -39,6 +39,44 @@ describe("runner supervisor", () => {
   });
 });
 
+describe("runner supervisor after an intentional exit", () => {
+  it("does not restart a runner that exited cleanly (shutdown, idle or signal), and exits itself", async () => {
+    const dir = tempDir("supervisor-clean");
+    const supervisor = path.join(dir, "supervise.sh");
+    const fakeNode = path.join(dir, "node");
+    const starts = path.join(dir, "starts.log");
+    writeFileSync(supervisor, runnerSupervisorScript());
+    // Stands in for a runner that DevSpace told to shut down: it exits 0.
+    writeFileSync(fakeNode, `#!/usr/bin/env bash\ndate +%s%N >> "${starts}"\nexit 0\n`, { mode: 0o755 });
+
+    const child = spawn("bash", [supervisor], {
+      env: {
+        ...process.env,
+        DEVSPACE_RUNNER_NODE: fakeNode,
+        DEVSPACE_RUNNER_BUNDLE: path.join(dir, "devspace-runner.mjs"),
+        DEVSPACE_SUPERVISOR_INITIAL_DELAY_SECONDS: "0.1",
+        DEVSPACE_SUPERVISOR_MAX_DELAY_SECONDS: "0.4",
+      },
+      stdio: "ignore",
+    });
+
+    const exitCode = await new Promise<number | null>((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGTERM");
+        resolve(null);
+      }, 2000);
+
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    expect(exitCode).toBe(0);
+    expect(readFileSync(starts, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+});
+
 describe("runner launch", () => {
   it("survives its caller's process group being killed the moment the launch returns", async () => {
     for (let attempt = 0; attempt < 3; attempt += 1) {

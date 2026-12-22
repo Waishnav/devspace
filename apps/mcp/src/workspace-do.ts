@@ -719,6 +719,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     onMutate: () => void,
     onBranchMaybeChanged: () => void,
     onSignal: (signal: CallSignal) => void,
+    onExternalEffect: () => void = () => undefined,
   ): Command[] {
     const computer = this.getComputer();
     const rawGitCmd = defineGitCommand(computer);
@@ -748,6 +749,8 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
       }
 
       if (subcommand === "push" && githubToken) {
+        onExternalEffect();
+
         try {
           const currentBranch =
             (await computer.git.currentBranch({ dir: WORKSPACE_DIR })) ?? meta.branchName;
@@ -857,6 +860,8 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
     const ghCommand = defineCommand("gh", async (args, bashCtx) => {
       const refusal = unsupportedGhForm(args, meta.repo);
+      // `gh` may create or change things on GitHub: a second run would do it again.
+      onExternalEffect();
 
       if (refusal) {
         onSignal({ kind: "unsupported", family: "gh", form: refusal.form });
@@ -897,6 +902,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
     });
 
     const devspaceCommand = defineCommand("devspace", async (args) => {
+      onExternalEffect();
       const subcommand = args[0] ?? "status";
 
       if (subcommand === "status") {
@@ -1487,6 +1493,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
 
       let mutated = false;
       let branchMaybeChanged = false;
+      let external = false;
       // Reported to the Worker, which emits the call's telemetry; nothing is stored here.
       const signals: CallSignal[] = [];
       const github = input.githubToken ? createGitHubGateway(input.githubToken) : null;
@@ -1508,6 +1515,9 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
           },
           (signal) => {
             signals.push(signal);
+          },
+          () => {
+            external = true;
           },
         ),
         env: {
@@ -1539,6 +1549,7 @@ export class WorkspaceDO extends DurableObject<WorkerEnv> {
         }),
         exitCode: result.exitCode,
         signals,
+        sideEffects: mutated || branchMaybeChanged || external,
       };
     });
   }

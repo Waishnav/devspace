@@ -116,20 +116,28 @@ export type HandoffInRpcResult =
     }
   | RpcErrorResult;
 
-export interface FileOpRpcInput extends WorkspaceRef {
+/**
+ * The DevSpace user making a call that uses the Codespace. Only the Codespace's owner may: a
+ * teammate in the same organization can neither read through it nor keep it awake.
+ */
+export interface RunnerCaller {
+  readonly userId: string;
+}
+
+export interface FileOpRpcInput extends WorkspaceRef, RunnerCaller {
   readonly operation: FileOperation;
 }
 
 export type FileOpRpcResult = { readonly ok: true; readonly body: RunnerResultBody } | RpcErrorResult;
 
-export interface ExecRpcInput extends WorkspaceRef {
+export interface ExecRpcInput extends WorkspaceRef, RunnerCaller {
   readonly command: string;
   readonly timeoutMs?: number;
   /** How long to wait for the command to finish before returning `running`; capped at MAX_EXEC_WAIT_MS. */
   readonly waitMs?: number;
 }
 
-export interface PollExecRpcInput {
+export interface PollExecRpcInput extends RunnerCaller {
   readonly organizationId: string;
   readonly execId: string;
   /** Byte offset in the combined output to resume from. */
@@ -161,12 +169,14 @@ export type ExecRpcResult =
     }
   | RpcErrorResult;
 
-export interface CancelExecRpcInput {
+export interface CancelExecRpcInput extends RunnerCaller {
   readonly organizationId: string;
   readonly execId: string;
 }
 
 export type CancelExecRpcResult = { readonly ok: true; readonly sent: boolean } | RpcErrorResult;
+
+export interface HandoffOutRpcInput extends WorkspaceRef, RunnerCaller {}
 
 export type HandoffOutRpcResult =
   | {

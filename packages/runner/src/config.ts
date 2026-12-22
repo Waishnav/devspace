@@ -34,7 +34,10 @@ export function readConfig(env: NodeJS.ProcessEnv, cwd: string): ConfigResult {
   const codespaceName = required("CODESPACE_NAME");
   const repository = required("GITHUB_REPOSITORY");
   const url = env.DEVSPACE_RUNNER_URL?.trim() || DEFAULT_SERVER_URL;
-  const idleMinutes = Number(env.DEVSPACE_RUNNER_IDLE_MINUTES ?? "30");
+  // Longer than the longest idle stop a user can set (60 minutes), so DevSpace's stop always comes
+  // first: an idle exit is final (the supervisor does not restart a clean exit), so it is only the
+  // backstop for a Codespace DevSpace never stopped.
+  const idleMinutes = Number(env.DEVSPACE_RUNNER_IDLE_MINUTES ?? "90");
 
   const urlError = checkServerUrl(url);
 

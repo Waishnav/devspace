@@ -374,9 +374,12 @@ describe("routing laws", () => {
         expect(edge.ok).toBe(false);
 
         if (boot.runner) {
-          // A runner that was away discards the worktree as soon as it is back.
+          // A runner that was away discards the worktree as soon as it is back: the next start brings it.
           if (!boot.runner.socket) {
-            await boot.runner.connect();
+            const started = await runnerStub(USER, repo).ensureStarted({ operationId: "op", userId: USER, repo, githubToken: "ghu_test_token", ref: "main" });
+            expect(started.ok, started.ok ? "" : started.error).toBe(true);
+            github.setState(boot.runner.codespaceName, "Available");
+            expect(await boot.runner.connect()).toBe(101);
             await settle(20);
           }
 
@@ -386,7 +389,54 @@ describe("routing laws", () => {
           boot.runner.disconnect();
         }
       }),
-      { numRuns: 24 },
+      { numRuns: 24, examples: [["codespace", [{ kind: "machine", path: "a.txt", value: "v1" }, { kind: "stop" }]]] },
+    );
+  }, 300_000);
+});
+
+describe("machine commands behind wrappers", () => {
+  /**
+   * Law, in Codespace mode: a command that runs a binary the edge lacks, directly or behind `env`,
+   * `timeout`, `time`, `bash -c` or `sh -c`, runs in the Codespace; a command that only mentions one
+   * in quoted text or arguments stays on the edge and wakes nothing; and no call ends in a CI redirect.
+   */
+  it("runs wrapped machine commands in the Codespace, never wakes for quoted text, and never answers with a CI redirect", async () => {
+    const machine = fc.constantFrom("write a.txt wrapped", "./scripts/test.sh", "node script.mjs");
+
+    const wrap = fc.constantFrom(
+      (inner: string) => `env NODE_ENV=test ${inner}`,
+      (inner: string) => `timeout 30 ${inner}`,
+      (inner: string) => `time ${inner}`,
+      (inner: string) => `bash -c '${inner}'`,
+      (inner: string) => `sh -c "${inner}"`,
+      (inner: string) => `bash -c 'cd . && ${inner}'`,
+    );
+
+    const quoted = fc.constantFrom("bash -c 'echo go'", "echo 'node x'", "grep -c 'write a.txt' README.md || true", "env FOO='node x' ls", "timeout 5 cat README.md", "sh -c \"echo cargo build\"");
+
+    const caseArb = fc.oneof(
+      fc.record({ command: fc.tuple(machine, wrap).map(([inner, wrapper]) => wrapper(inner)), needsMachine: fc.constant(true) }),
+      fc.record({ command: quoted, needsMachine: fc.constant(false) }),
+    );
+
+    await fc.assert(
+      fc.asyncProperty(caseArb, async ({ command, needsMachine }) => {
+        serial += 1;
+        const repo = `qa/wrap-${serial}`;
+        const workspaceId = `ws_wrap_${serial}`;
+        const boot = new Boot(repo);
+        await setComputeMode(repo, "codespace");
+        await seedWorkspace(ORG, workspaceId, USER, repo);
+        const before = wakes;
+
+        const result = await boot.during(() => callTool("bash", { workspace_id: workspaceId, command }));
+
+        expect(result.text, command).not.toContain("cannot run in the Edge VFS");
+        expect(wakes - before, `${command}: wakes`).toBe(needsMachine ? 1 : 0);
+        expect(result.text.startsWith("ran: "), `${command}: served by the Codespace\n${result.text}`).toBe(needsMachine);
+        boot.runner?.disconnect();
+      }),
+      { numRuns: 16 },
     );
   }, 300_000);
 });

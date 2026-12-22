@@ -137,7 +137,7 @@ describe("ownership model", () => {
             }
 
             case "codespaceWrite": {
-              const result = await stub.fileOp({ organizationId: ORG, workspaceId, operation: { op: "write", path: op.path, content: op.value } });
+              const result = await stub.fileOp({ organizationId: ORG, userId: user.userId, workspaceId, operation: { op: "write", path: op.path, content: op.value } });
               expect(result.ok, `runner write while ${owner}, awake=${awake}`).toBe(owner === "codespace" && awake);
 
               if (result.ok) {

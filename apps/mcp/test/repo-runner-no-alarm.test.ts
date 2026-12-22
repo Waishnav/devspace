@@ -20,7 +20,7 @@ describe("RepoRunnerDO without autonomous jobs", () => {
     await seedWorkspace("org_noalarm", "ws_noalarm", user.userId, REPO);
     const handed = await stub.handoffIn({ operationId: "op", userId: user.userId, repo: REPO, organizationId: "org_noalarm", workspaceId: "ws_noalarm" });
     expect(handed.ok).toBe(true);
-    const ran = await stub.exec({ organizationId: "org_noalarm", workspaceId: "ws_noalarm", command: "echo hi", waitMs: 2000 });
+    const ran = await stub.exec({ organizationId: "org_noalarm", userId: user.userId, workspaceId: "ws_noalarm", command: "echo hi", waitMs: 2000 });
     expect(ran.ok).toBe(true);
 
     expect(await runInDurableObject(stub, (_instance: RepoRunnerDO, state) => state.storage.getAlarm())).toBeNull();

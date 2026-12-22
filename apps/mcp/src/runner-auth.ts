@@ -2,14 +2,18 @@ import { account, createDb } from "@devspace/db";
 import { and, eq } from "drizzle-orm";
 import { codespacesPort, runGitHub } from "./codespaces-port.ts";
 import type { WorkerEnv } from "./env.ts";
-import { buildRepoRunnerKey, RUNNER_CONNECT_HEADERS } from "./repo-runner-rpc.ts";
+import type { CodespaceState } from "@devspace/github";
+import { buildRepoRunnerKey, DEVSPACE_CODESPACE_DISPLAY_NAME, RUNNER_CONNECT_HEADERS } from "./repo-runner-rpc.ts";
 import { logCostEvent } from "./telemetry.ts";
 
 export type RunnerAuthResult =
   | { readonly ok: true; readonly userId: string; readonly repo: string; readonly codespaceName: string }
-  | { readonly ok: false; readonly status: 400 | 401 | 403 | 503; readonly error: string };
+  | { readonly ok: false; readonly status: 400 | 401 | 403 | 409 | 503; readonly error: string };
 
 const CODESPACE_NAME = /^[A-Za-z0-9][A-Za-z0-9-]{0,255}$/;
+
+/** States in which a Codespace's container runs, so a runner inside it can exist. */
+const RUNNER_STATES: ReadonlySet<CodespaceState> = new Set(["Available", "Starting", "Updating", "Rebuilding"]);
 
 /**
  * Authenticates a runner without any secret DevSpace provisions or stores.
@@ -19,7 +23,14 @@ const CODESPACE_NAME = /^[A-Za-z0-9][A-Za-z0-9-]{0,255}$/;
  * 1. `GET /user` with that token names the GitHub user;
  * 2. that GitHub user maps to a DevSpace user through the stored sign-in account;
  * 3. the DevSpace user's own app token reads `GET /user/codespaces/{name}`, which
- *    only succeeds for a Codespace that user owns and names its repository.
+ *    only succeeds for a Codespace that user owns and names its repository; it must be
+ *    DevSpace's own Codespace (its display name) and running;
+ * 4. the presented token itself must be able to push to that repository. A Codespace's
+ *    token is scoped to its own repository, so another of the user's Codespaces (say one
+ *    running untrusted code on a public fork) cannot pose as this one's runner. A command
+ *    inside this same Codespace can still read its token: accepted, it already has the files.
+ *
+ * RepoRunnerDO then accepts only the Codespace it created or adopted, by name.
  *
  * A provisioned per-user secret could replace this function without touching
  * the route or RepoRunnerDO.
@@ -67,6 +78,24 @@ export async function authenticateRunner(env: WorkerEnv, request: Request): Prom
     }
 
     return { ok: false, status: 503, error: "GitHub could not confirm the Codespace; retry shortly." };
+  }
+
+  if (codespace.value.displayName !== DEVSPACE_CODESPACE_DISPLAY_NAME) {
+    return { ok: false, status: 403, error: "This Codespace was not created by DevSpace." };
+  }
+
+  if (!RUNNER_STATES.has(codespace.value.state)) {
+    return { ok: false, status: 409, error: `The Codespace is ${codespace.value.state}; a runner cannot connect to it now.` };
+  }
+
+  const canPush = await port.canPushTo(token, codespace.value.repoFullName).catch(() => null);
+
+  if (canPush === null) {
+    return { ok: false, status: 503, error: "GitHub could not confirm the runner token; retry shortly." };
+  }
+
+  if (!canPush) {
+    return { ok: false, status: 403, error: "The runner token has no access to this Codespace's repository." };
   }
 
   return { ok: true, userId: owner.userId, repo: codespace.value.repoFullName, codespaceName: codespace.value.name };
