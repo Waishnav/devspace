@@ -149,55 +149,67 @@ workspace and:
 - show a change-review card at the end of a turn
 - delegate to your coding agents through the same `devspace agents` CLI
 
-### Run Multiple DevSpace Instances Behind One Domain (`/ma` and `/mb`)
+### Control Multiple Remote Machines Through One Domain (`/ma` and `/mb`)
 
-You can expose multiple DevSpace processes on one hostname by assigning each
-instance its own URL path prefix. Set the first instance's `publicBaseUrl` to
-`https://devspace.example.com/ma` and the second to
-`https://devspace.example.com/mb`. Do not append `/mcp`: DevSpace adds that
-endpoint suffix itself and serves the Workspace UI under the same prefix
-(`/ma/web` or `/mb/web`).
+Use one AI control plane to work on several independent machines. Run a
+separate DevSpace server on each machine, then use one HTTPS domain and a
+reverse proxy as the entry point. The URL path identifies the remote machine:
+`/ma` routes to machine A and `/mb` routes to machine B. The machines do not
+share a filesystem, process space, credentials, or DevSpace state.
 
-Each process needs a distinct local port and its own config/state directory.
-For example, the relevant settings are:
+Set each machine's `publicBaseUrl` to the same domain with its own path prefix.
+Do not append `/mcp`: DevSpace adds that endpoint suffix itself and serves the
+Workspace UI under the same prefix (`/ma/web` or `/mb/web`). Each machine
+keeps its own config, allowed roots, and state directory. For example, on
+machine A:
 
 ```jsonc
-// Instance A
+// Machine A
 {
-  "server": { "host": "127.0.0.1", "port": 7676, "publicBaseUrl": "https://devspace.example.com/ma" },
+  "server": { "host": "0.0.0.0", "port": 7676, "publicBaseUrl": "https://devspace.example.com/ma" },
   "workspaces": { "allowedRoots": ["~/project-a"] },
   "storage": { "stateDir": "~/.local/share/devspace-ma" }
 }
 ```
 
 ```jsonc
-// Instance B
+// Machine B
 {
-  "server": { "host": "127.0.0.1", "port": 7677, "publicBaseUrl": "https://devspace.example.com/mb" },
+  "server": { "host": "0.0.0.0", "port": 7677, "publicBaseUrl": "https://devspace.example.com/mb" },
   "workspaces": { "allowedRoots": ["~/project-b"] },
   "storage": { "stateDir": "~/.local/share/devspace-mb" }
 }
 ```
 
-Keep each instance's `allowedRoots` narrow; it controls which local folders
-that instance can open. Save the two configurations in separate directories
-and start each process with its matching `DEVSPACE_CONFIG_DIR` (for example,
-`DEVSPACE_CONFIG_DIR=~/.devspace-ma devspace serve` and
-`DEVSPACE_CONFIG_DIR=~/.devspace-mb devspace serve`). The separate `storage.stateDir`
-values keep their databases and other persisted state isolated as well.
+Keep each machine's `allowedRoots` narrow; they control which folders on that
+machine its DevSpace server can open. Configure and start each server on its
+own machine, using its own `DEVSPACE_CONFIG_DIR` (for example,
+`DEVSPACE_CONFIG_DIR=~/.devspace-ma devspace serve` on A and
+`DEVSPACE_CONFIG_DIR=~/.devspace-mb devspace serve` on B). The separate
+`storage.stateDir` values keep databases and persisted state isolated.
+
+The reverse proxy is the shared public entry point and must be able to reach
+both machines over a private network or a tunnel. Because the example binds
+DevSpace to `0.0.0.0` so the proxy can reach it, restrict each port with the
+machine firewall to the proxy or private network; do not expose these ports
+directly to the public internet. In the example below,
+`10.0.0.11` and `10.0.0.12` are the private addresses of machines A and B;
+replace them with addresses reachable from your proxy. Do not use
+`127.0.0.1` for a remote machine unless the DevSpace process runs on the proxy
+itself.
 
 The Nginx proxy must preserve the full URI for OAuth Well-Known discovery, but
 strip the `/ma` or `/mb` prefix from ordinary requests before forwarding:
 
 ```nginx
 location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/ma(.*)$ {
-    proxy_pass http://127.0.0.1:7676;
+    proxy_pass http://10.0.0.11:7676;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 }
 location ^~ /ma/ {
-    proxy_pass http://127.0.0.1:7676/;
+    proxy_pass http://10.0.0.11:7676/;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -205,13 +217,13 @@ location ^~ /ma/ {
 }
 
 location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/mb(.*)$ {
-    proxy_pass http://127.0.0.1:7677;
+    proxy_pass http://10.0.0.12:7677;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 }
 location ^~ /mb/ {
-    proxy_pass http://127.0.0.1:7677/;
+    proxy_pass http://10.0.0.12:7677/;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -219,7 +231,10 @@ location ^~ /mb/ {
 }
 ```
 
-Connect each host to its instance's MCP endpoint:
+Add a separate MCP connector for each remote machine in your AI host. Each
+connector controls only the machine behind its URL; the path does not combine
+the machines into one server or automatically switch machines within a
+connector:
 
 ```text
 https://devspace.example.com/ma/mcp

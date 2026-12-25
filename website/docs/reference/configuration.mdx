@@ -66,19 +66,25 @@ Omitted keys use the defaults shown.
 ## Server
 
 `publicBaseUrl` is the complete public base URL MCP clients use for OAuth discovery.
-Its optional pathname is the instance context path, so `https://devspace.example.com/ma`
-produces the public MCP URL `https://devspace.example.com/ma/mcp` and Workspace pages
-under `/ma/web`. Do not include `/mcp` itself. This lets multiple DevSpace instances
-share one hostname behind a reverse proxy. The proxy should route the matching
-`/ma/` traffic to this instance and strip `/ma` before forwarding ordinary requests;
-OAuth Well-Known requests must be routed to the same instance while retaining their
-full `/.well-known/.../ma...` request path.
+Its optional pathname is the context path for this DevSpace server, so
+`https://devspace.example.com/ma` produces the public MCP URL
+`https://devspace.example.com/ma/mcp` and Workspace pages under `/ma/web`.
+Do not include `/mcp` itself. A common deployment uses one public reverse proxy
+to route different prefixes to DevSpace servers on different remote machines.
+For example, `/ma` can identify machine A and `/mb` machine B. Each server
+remains independent and can access only the roots and state configured on its
+own machine. The proxy routes the matching prefix to that server and strips
+the prefix before forwarding ordinary requests; OAuth Well-Known requests
+must reach the same server while retaining their full request path.
 
 Allowed Host headers derive from the URL hostname, so requests through any other
 hostname get `403 Invalid Host`; `["*"]` in `allowedHosts` is for local debugging only.
 
-For multiple instances behind Nginx, give each instance a distinct prefix in
-`publicBaseUrl` (for example `/ma` and `/mb`). Route each instance’s
+For multiple remote machines behind one Nginx entry point, give each machine's
+DevSpace server a distinct prefix in `publicBaseUrl` (for example `/ma` and
+`/mb`). The Nginx host must be able to reach each machine over a private
+network or user-managed tunnel. Define upstreams using addresses reachable
+from Nginx, then route each machine's
 `/.well-known/oauth-authorization-server/<prefix>` and
 `/.well-known/oauth-protected-resource/<prefix>/mcp` requests to that instance
 without rewriting the URI. Route its ordinary `/<prefix>/` traffic to the same
@@ -117,7 +123,13 @@ location ^~ /mb/ {
 ```
 
 The Well-Known rules preserve the full URI; the ordinary prefix rules strip
-`/ma` or `/mb` before forwarding.
+`/ma` or `/mb` before forwarding. The upstream names must resolve to the
+corresponding remote machine and port; they need not be local processes on
+the Nginx host. On a remote machine, DevSpace must listen on an interface the
+proxy can reach rather than only `127.0.0.1`. If you bind to `0.0.0.0` or a
+private interface, use the machine firewall to restrict the DevSpace port to
+the proxy or trusted private network; do not expose it directly to the public
+internet.
 
 `trustProxy` controls which client IP DevSpace logs and rate-limits OAuth by.
 `false` ignores forwarding headers. `"loopback"` trusts `X-Forwarded-For` only
