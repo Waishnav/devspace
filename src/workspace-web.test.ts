@@ -83,11 +83,13 @@ test("workspace pages preserve the public context path behind a prefix-stripping
   assert.equal(accepted.headers.get("location"), "/ma/web/w/ws_web");
   const cookie = accepted.headers.get("set-cookie") ?? "";
   assert.match(cookie, /Path=\/ma\/web/);
+
   const logout = await fetch(`${baseUrl}/web/logout`, {
     method: "POST",
     headers: { ...sameOrigin, Cookie: cookie.split(";")[0]! },
     redirect: "manual",
   });
+
   assert.equal(logout.headers.get("location"), "/ma/web/login");
   assert.match(logout.headers.get("set-cookie") ?? "", /Path=\/ma\/web/);
   assert.equal(workspaceWebUrl({ publicBaseUrl: "https://public.example.com/ma" }), "https://public.example.com/ma/web/");

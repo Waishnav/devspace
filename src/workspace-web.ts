@@ -136,6 +136,7 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
     const requestedPath = !contextPath || req.originalUrl.startsWith(`${contextPath}/`)
       ? req.originalUrl
       : `${contextPath}${req.originalUrl}`;
+
     res.redirect(303, `${publicWebPath}/login?next=${encodeURIComponent(requestedPath)}`);
   });
 

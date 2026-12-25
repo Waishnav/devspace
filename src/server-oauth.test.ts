@@ -13,12 +13,14 @@ import { writeTestDevspaceConfig } from "./test-support/config.js";
 
 test("OAuth discovery preserves a reverse-proxy context path", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "devspace-http-oauth-prefix-"));
+
   const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
     server: { publicBaseUrl: "https://agent.example.com/ma" },
     storage: { stateDir: join(root, "state") },
     workspaces: { allowedRoots: [root] },
     logging: { level: "silent" },
   }));
+
   const running = createServer(config);
   const listener = running.app.listen(0, "127.0.0.1");
   t.after(async () => {
@@ -34,13 +36,15 @@ test("OAuth discovery preserves a reverse-proxy context path", async (t) => {
 
   const authorizationResponse = await fetch(`${baseUrl}/.well-known/oauth-authorization-server/ma`);
   assert.equal(authorizationResponse.status, 200);
-  const authorizationMetadata = await authorizationResponse.json() as {
+
+  const authorizationMetadata: {
     issuer: string;
     authorization_endpoint: string;
     token_endpoint: string;
     registration_endpoint?: string;
     revocation_endpoint?: string;
-  };
+  } = await authorizationResponse.json();
+
   assert.equal(authorizationMetadata.issuer, "https://agent.example.com/ma");
   assert.equal(new URL(authorizationMetadata.authorization_endpoint).pathname, "/ma/authorize");
   assert.equal(new URL(authorizationMetadata.token_endpoint).pathname, "/ma/token");
@@ -49,10 +53,12 @@ test("OAuth discovery preserves a reverse-proxy context path", async (t) => {
 
   const resourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/ma/mcp`);
   assert.equal(resourceResponse.status, 200);
-  const resourceMetadata = await resourceResponse.json() as {
+
+  const resourceMetadata: {
     resource: string;
     authorization_servers: string[];
-  };
+  } = await resourceResponse.json();
+
   assert.equal(resourceMetadata.resource, "https://agent.example.com/ma/mcp");
   assert.deepEqual(resourceMetadata.authorization_servers, ["https://agent.example.com/ma"]);
 

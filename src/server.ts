@@ -1261,21 +1261,37 @@ export function createServer(
     // advertised URLs to the publicBaseUrl prefix; Nginx strips that prefix
     // before forwarding the endpoint request to this instance.
     const originalJson = res.json.bind(res);
-    res.json = ((body: unknown) => {
-      if (!isObjectValue(body) || !("issuer" in body) || body.issuer !== issuerUrl.href) {
+
+    type OAuthDiscoveryMetadata = {
+      issuer: string;
+      authorization_endpoint?: string;
+      token_endpoint?: string;
+      registration_endpoint?: string;
+      revocation_endpoint?: string;
+    };
+
+    // SAFETY: Express Response.json is overloaded; this wrapper preserves its call contract and only rewrites the SDK's discovery metadata response.
+    res.json = ((body: OAuthDiscoveryMetadata) => {
+      if (body.issuer !== issuerUrl.href) {
         return originalJson(body);
       }
 
-      const metadata = { ...(body as Record<string, unknown>) };
-      const endpointPaths = {
-        authorization_endpoint: "authorize",
-        token_endpoint: "token",
-        registration_endpoint: "register",
-        revocation_endpoint: "revoke",
-      } as const;
+      const metadata = { ...body };
 
-      for (const [field, path] of Object.entries(endpointPaths)) {
-        if (isJsonString(metadata[field])) metadata[field] = publicUrl(config.publicBaseUrl, path);
+      if (metadata.authorization_endpoint) {
+        metadata.authorization_endpoint = publicUrl(config.publicBaseUrl, "authorize");
+      }
+
+      if (metadata.token_endpoint) {
+        metadata.token_endpoint = publicUrl(config.publicBaseUrl, "token");
+      }
+
+      if (metadata.registration_endpoint) {
+        metadata.registration_endpoint = publicUrl(config.publicBaseUrl, "register");
+      }
+
+      if (metadata.revocation_endpoint) {
+        metadata.revocation_endpoint = publicUrl(config.publicBaseUrl, "revoke");
       }
 
       return originalJson(metadata);
