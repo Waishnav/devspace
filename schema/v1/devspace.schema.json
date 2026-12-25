@@ -31,6 +31,7 @@
         },
         "publicBaseUrl": {
           "default": null,
+          "description": "Public base URL for this DevSpace server. Its pathname is the reverse-proxy context path; omit the MCP /mcp suffix. Different remote machines can use distinct path prefixes behind one reverse proxy.",
           "anyOf": [
             {
               "type": "string",

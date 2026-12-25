@@ -1532,7 +1532,7 @@ async function issueTestAccessToken(
   clientName: string,
 ): Promise<string> {
   const redirectUri = "http://127.0.0.1/callback";
-  const resource = new URL("/mcp", publicBaseUrl).href;
+  const resource = `${publicBaseUrl.replace(/\/+$/, "")}/mcp`;
   const verifier = "devspace-modern-protocol-test-verifier-0123456789";
   const challenge = createHash("sha256").update(verifier).digest("base64url");
 

@@ -30,9 +30,10 @@ consumer Muse currently documents connectors through APIs and CLIs.
     ```
 
   </Step>
-  <Step title="Save the public origin">
-    Use the origin **without** `/mcp`. Setup asks for it; you can change it
-    later:
+  <Step title="Save the public base URL">
+    Use the public base URL **without** `/mcp`. Include a path prefix such as
+    `/ma` when Nginx routes this instance under a subpath. Setup asks for it; you
+    can change it later:
 
     ```bash
     npx @waishnav/devspace config set publicBaseUrl https://your-tunnel.example.com
@@ -62,6 +63,27 @@ consumer Muse currently documents connectors through APIs and CLIs.
 
 Protocol compatibility is automatic: the same `/mcp` endpoint serves the
 2026-07-28 per-request protocol and older 2025-era clients statelessly.
+
+## Connect multiple remote machines
+
+To use one public domain as the entry point to several machines, run an
+independent DevSpace server on each machine and route a different path prefix
+to each server through your reverse proxy. For example, configure machine A
+with `https://devspace.example.com/ma` and machine B with
+`https://devspace.example.com/mb`, then add both resulting MCP URLs as
+separate connectors:
+
+```txt
+https://devspace.example.com/ma/mcp
+https://devspace.example.com/mb/mcp
+```
+
+Each connector controls only its corresponding machine. Each server keeps
+its own allowed roots, credentials, and persisted state; a path prefix routes
+requests but does not aggregate machines into one DevSpace server. Your
+reverse proxy must be able to reach every machine over a private network or
+a user-managed tunnel. See the [configuration reference](/reference/configuration#server)
+for the Nginx routing rules and network-binding considerations.
 
 ## A session
 

@@ -3,10 +3,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
-import { loadAgentConfig, loadConfig } from "./config.js";
+import { loadAgentConfig, loadConfig, publicContextPath, publicUrl } from "./config.js";
 import { writeDevspaceAuth, writeDevspaceConfig } from "./user-config.js";
 
 const ownerToken = "test-owner-token-that-is-long-enough";
+
+test("publicBaseUrl pathname is the context path for derived public URLs", () => {
+  assert.equal(publicContextPath("https://devspace.example.com"), "");
+  assert.equal(publicContextPath("https://devspace.example.com/ma/"), "/ma");
+  assert.equal(publicUrl("https://devspace.example.com/ma", "/mcp"), "https://devspace.example.com/ma/mcp");
+  assert.equal(publicUrl("https://devspace.example.com", "mcp"), "https://devspace.example.com/mcp");
+});
 
 function tempConfigDir(t: TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));

@@ -150,6 +150,18 @@ function parseRequiredSecret(value: string | undefined): string {
   return secret;
 }
 
+/** The URL path prefix at which this instance is exposed by its reverse proxy. */
+export function publicContextPath(publicBaseUrl: string): string {
+  return new URL(publicBaseUrl).pathname.replace(/\/+$/, "");
+}
+
+/** Build an externally visible URL below publicBaseUrl without discarding its path prefix. */
+export function publicUrl(publicBaseUrl: string, path: string): string {
+  const base = publicBaseUrl.replace(/\/+$/, "");
+
+  return `${base}/${path.replace(/^\/+/, "")}`;
+}
+
 function parsePublicBaseUrl(value: string): string {
   const parsed = new URL(value);
   parsed.hash = "";

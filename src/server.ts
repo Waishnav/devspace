@@ -27,7 +27,7 @@ import {
   isArtifactDownloadSupportedPlatform,
   registerArtifactTools,
 } from "./artifact-tools.js";
-import { loadConfig, type ServerConfig } from "./config.js";
+import { loadConfig, publicContextPath, publicUrl, type ServerConfig } from "./config.js";
 import {
   createOpenAIIncomingArtifactAdapter,
   type IncomingArtifactAdapter,
@@ -309,7 +309,7 @@ function nodeMcpResponse(response: globalThis.Response): globalThis.Response {
 }
 
 function assetBaseUrl(config: ServerConfig): string {
-  return `${config.publicBaseUrl.replace(/\/+$/, "")}/mcp-app-assets`;
+  return publicUrl(config.publicBaseUrl, "mcp-app-assets");
 }
 
 function uiManifestUrl(): URL {
@@ -365,7 +365,7 @@ ${stylesheets}
 }
 
 function appCsp(config: ServerConfig) {
-  const publicBaseUrl = config.publicBaseUrl.replace(/\/+$/, "");
+  const publicBaseUrl = new URL(config.publicBaseUrl).origin;
 
   return {
     resourceDomains: [publicBaseUrl],
@@ -1076,7 +1076,8 @@ export function createServer(
     ...optionalFields(allowedHosts ? { allowedHosts } : undefined),
   });
 
-  const mcpUrl = new URL("/mcp", config.publicBaseUrl);
+  const issuerUrl = new URL(config.publicBaseUrl);
+  const mcpUrl = new URL(publicUrl(config.publicBaseUrl, "mcp"));
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
   const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
 
@@ -1240,11 +1241,69 @@ export function createServer(
     next();
   });
 
+  const contextPath = publicContextPath(config.publicBaseUrl);
+  const authorizationMetadataPath = `/.well-known/oauth-authorization-server${contextPath}`;
+
+  app.use((req, res, next) => {
+    if (contextPath && (req.path === authorizationMetadataPath || req.path === `${authorizationMetadataPath}/`)) {
+      // RFC 8414 path-based issuers append the issuer path after the well-known
+      // segment. The SDK handler serves the metadata document at its root path.
+      req.url = `/.well-known/oauth-authorization-server${req.url.slice(req.path.length)}`;
+    }
+
+    if (!req.path.startsWith("/.well-known/oauth-authorization-server")) {
+      next();
+
+      return;
+    }
+
+    // The SDK builds OAuth endpoint URLs from root-relative paths. Rewrite the
+    // advertised URLs to the publicBaseUrl prefix; Nginx strips that prefix
+    // before forwarding the endpoint request to this instance.
+    const originalJson = res.json.bind(res);
+
+    type OAuthDiscoveryMetadata = {
+      issuer: string;
+      authorization_endpoint?: string;
+      token_endpoint?: string;
+      registration_endpoint?: string;
+      revocation_endpoint?: string;
+    };
+
+    // SAFETY: Express Response.json is overloaded; this wrapper preserves its call contract and only rewrites the SDK's discovery metadata response.
+    res.json = ((body: OAuthDiscoveryMetadata) => {
+      if (body.issuer !== issuerUrl.href) {
+        return originalJson(body);
+      }
+
+      const metadata = { ...body };
+
+      if (metadata.authorization_endpoint) {
+        metadata.authorization_endpoint = publicUrl(config.publicBaseUrl, "authorize");
+      }
+
+      if (metadata.token_endpoint) {
+        metadata.token_endpoint = publicUrl(config.publicBaseUrl, "token");
+      }
+
+      if (metadata.registration_endpoint) {
+        metadata.registration_endpoint = publicUrl(config.publicBaseUrl, "register");
+      }
+
+      if (metadata.revocation_endpoint) {
+        metadata.revocation_endpoint = publicUrl(config.publicBaseUrl, "revoke");
+      }
+
+      return originalJson(metadata);
+    }) as Response["json"];
+    next();
+  });
+
   app.use(
     mcpAuthRouter({
       provider: oauthProvider,
-      issuerUrl: new URL(config.publicBaseUrl),
-      baseUrl: new URL(config.publicBaseUrl),
+      issuerUrl,
+      baseUrl: issuerUrl,
       resourceServerUrl,
       scopesSupported: config.oauth.scopes,
       resourceName: "DevSpace",

@@ -149,6 +149,101 @@ workspace and:
 - show a change-review card at the end of a turn
 - delegate to your coding agents through the same `devspace agents` CLI
 
+### Control Multiple Remote Machines Through One Domain (`/ma` and `/mb`)
+
+Use one AI control plane to work on several independent machines. Run a
+separate DevSpace server on each machine, then use one HTTPS domain and a
+reverse proxy as the entry point. The URL path identifies the remote machine:
+`/ma` routes to machine A and `/mb` routes to machine B. The machines do not
+share a filesystem, process space, credentials, or DevSpace state.
+
+Set each machine's `publicBaseUrl` to the same domain with its own path prefix.
+Do not append `/mcp`: DevSpace adds that endpoint suffix itself and serves the
+Workspace UI under the same prefix (`/ma/web` or `/mb/web`). Each machine
+keeps its own config, allowed roots, and state directory. For example, on
+machine A:
+
+```jsonc
+// Machine A
+{
+  "server": { "host": "0.0.0.0", "port": 7676, "publicBaseUrl": "https://devspace.example.com/ma" },
+  "workspaces": { "allowedRoots": ["~/project-a"] },
+  "storage": { "stateDir": "~/.local/share/devspace-ma" }
+}
+```
+
+```jsonc
+// Machine B
+{
+  "server": { "host": "0.0.0.0", "port": 7677, "publicBaseUrl": "https://devspace.example.com/mb" },
+  "workspaces": { "allowedRoots": ["~/project-b"] },
+  "storage": { "stateDir": "~/.local/share/devspace-mb" }
+}
+```
+
+Keep each machine's `allowedRoots` narrow; they control which folders on that
+machine its DevSpace server can open. Configure and start each server on its
+own machine, using its own `DEVSPACE_CONFIG_DIR` (for example,
+`DEVSPACE_CONFIG_DIR=~/.devspace-ma devspace serve` on A and
+`DEVSPACE_CONFIG_DIR=~/.devspace-mb devspace serve` on B). The separate
+`storage.stateDir` values keep databases and persisted state isolated.
+
+The reverse proxy is the shared public entry point and must be able to reach
+both machines over a private network or a tunnel. Because the example binds
+DevSpace to `0.0.0.0` so the proxy can reach it, restrict each port with the
+machine firewall to the proxy or private network; do not expose these ports
+directly to the public internet. In the example below,
+`10.0.0.11` and `10.0.0.12` are the private addresses of machines A and B;
+replace them with addresses reachable from your proxy. Do not use
+`127.0.0.1` for a remote machine unless the DevSpace process runs on the proxy
+itself.
+
+The Nginx proxy must preserve the full URI for OAuth Well-Known discovery, but
+strip the `/ma` or `/mb` prefix from ordinary requests before forwarding:
+
+```nginx
+location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/ma(.*)$ {
+    proxy_pass http://10.0.0.11:7676;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+location ^~ /ma/ {
+    proxy_pass http://10.0.0.11:7676/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+}
+
+location ~ ^/\.well-known/(oauth-authorization-server|oauth-protected-resource)/mb(.*)$ {
+    proxy_pass http://10.0.0.12:7677;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+location ^~ /mb/ {
+    proxy_pass http://10.0.0.12:7677/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+}
+```
+
+Add a separate MCP connector for each remote machine in your AI host. Each
+connector controls only the machine behind its URL; the path does not combine
+the machines into one server or automatically switch machines within a
+connector:
+
+```text
+https://devspace.example.com/ma/mcp
+https://devspace.example.com/mb/mcp
+```
+
+See the [configuration reference](https://devspace.run/docs/reference/configuration)
+for more on path prefixes and OAuth proxy routing.
+
 > [!NOTE]
 > Using DevSpace as an MCP connector isn't against OpenAI's Usage Policies — it's
 > a standard custom App/connector setup, and writing or running code isn't a
